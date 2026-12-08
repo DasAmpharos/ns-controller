@@ -64,6 +64,8 @@ Stick conversion from the old float range: `raw = round((v + 1) * 2047.5)`, clam
 | 0x21 | `MACRO_RUN` | `macro_id:u16` | `ACK` (`MACRO_INCOMPLETE` unless all `total` keyframes are loaded) |
 | 0x22 | `ABORT` | none | `ACK`; the macro stops, state → neutral, `MACRO_DONE(result=ABORTED)` follows |
 | 0x30 | `REBOOT` | `bootsel:u8` (1 = reboot into the USB bootloader, for flashing) | `ACK`, then reboot |
+| 0x40 | `BT_PAIR` | `seconds:u8` (0 = close the window) | `ACK` (`NOT_READY` on a board without Bluetooth) |
+| 0x41 | `BT_FORGET` | none | `ACK` (`NOT_READY` without Bluetooth); disconnects and deletes every stored link key |
 
 `MACRO_LOAD`: up to 15 keyframes per frame, `total` ≤ 2048. Chunks must arrive in order (`offset` = keyframes
 loaded so far; a gap → `BAD_ARG`). Loading a new `macro_id` discards a partly loaded one. Loading while a macro runs
@@ -85,7 +87,8 @@ loaded so far; a gap → `BAD_ARG`). Loading a new `macro_id` discards a partly 
 `ns-controller 0.2.0+d97e518 (pico2_w)`.
 
 `STATUS.flags`: bit0 USB mounted, bit1 host suspended (Switch asleep), bit2 Pro Controller handshake complete,
-bit3 input reports flowing, bit4 macro running, bit5 safety release active.
+bit3 input reports flowing, bit4 macro running, bit5 safety release active, bit6 Bluetooth controller connected,
+bit7 Bluetooth pairing window open. (Bits 6 and 7 were added without a version bump: an older brain ignores them.)
 
 ACK status: `0 OK, 1 BUSY, 2 BAD_ARG, 3 UNKNOWN_TYPE, 4 VERSION_MISMATCH, 5 MACRO_INCOMPLETE, 6 NOT_READY`.
 
@@ -98,6 +101,14 @@ ACK status: `0 OK, 1 BUSY, 2 BAD_ARG, 3 UNKNOWN_TYPE, 4 VERSION_MISMATCH, 5 MACR
 3. **One macro at a time.** `SET_STATE`, `MACRO_LOAD`, `MACRO_RUN` while one runs → `BUSY`. `ABORT` always works.
 4. **Watchdog:** hardware watchdog 1,000 ms, fed from the main loop. After a watchdog reset, `BOOT` says so.
 5. **Report timing:** an input report on every state change (next available IN transfer) and at least every 8 ms.
+6. **Bluetooth controller** (Pico W / Pico 2 W builds): a paired controller in Switch mode adds its input to the
+   brain's state while no macro runs (buttons ORed; a stick deflected past 0x100 from centre replaces the brain's
+   stick). While a macro runs the controller is ignored. It is released when it disconnects, or after 500 ms
+   without a report once it streams full reports. The safety release (rule 1) applies to the brain's state only.
+   `BT_PAIR` opens a pairing window: the Pico searches for a device whose Class of Device is gamepad/joystick and
+   connects to the first one; the link key is kept in flash. Paired controllers reconnect on their own; others are
+   declined. A window also opens for 60 s at boot while nothing is paired, and on a 3 s BOOTSEL hold. Only one
+   controller at a time: `BT_PAIR` while one is connected is logged and ignored.
 
 ## Brain-side compile rules (`MacroBuilder.build()`)
 

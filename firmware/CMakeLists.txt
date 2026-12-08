@@ -43,6 +43,8 @@ add_custom_command(
 add_executable(ns_controller_fw
     src/main.c
     src/bootsel.c
+    src/bt_host.c
+    src/gamepad.c
     src/link.c
     src/log.c
     src/player.c
@@ -57,7 +59,10 @@ target_compile_definitions(ns_controller_fw PRIVATE FW_VERSION="${FW_VERSION}" F
 target_compile_options(ns_controller_fw PRIVATE -Wall -Wextra)
 target_link_libraries(ns_controller_fw PRIVATE pico_stdlib pico_bootrom hardware_uart hardware_watchdog tinyusb_device)
 if (PICO_CYW43_SUPPORTED)
-    target_link_libraries(ns_controller_fw PRIVATE pico_cyw43_arch_none)
+    # Pico W / Pico 2 W: the wireless chip drives the LED, and its Bluetooth radio pairs with controllers
+    # (bt_host.c, configured by src/btstack_config.h). Polled from the main loop; Wi-Fi stays off.
+    target_link_libraries(ns_controller_fw PRIVATE pico_cyw43_arch_none pico_btstack_classic pico_btstack_cyw43)
+    target_compile_definitions(ns_controller_fw PRIVATE NSC_BLUETOOTH=1)
 endif ()
 
 # USB belongs to the Switch and UART0 to our own log, so no SDK stdio at all.

@@ -31,6 +31,8 @@ enum {
     MSG_MACRO_RUN = 0x21,
     MSG_ABORT = 0x22,
     MSG_REBOOT = 0x30,
+    MSG_BT_PAIR = 0x40,
+    MSG_BT_FORGET = 0x41,
     // Pico -> brain
     MSG_ACK = 0x80,
     MSG_HELLO_REPLY = 0x81,
@@ -58,6 +60,8 @@ enum {
     STATUS_REPORTS_FLOWING = 1 << 3,
     STATUS_MACRO_RUNNING = 1 << 4,
     STATUS_SAFETY_RELEASE = 1 << 5,
+    STATUS_BT_CONNECTED = 1 << 6,  // a Bluetooth controller is connected
+    STATUS_BT_PAIRING = 1 << 7,  // a pairing window is open
 };
 
 enum { MACRO_COMPLETED = 0, MACRO_ABORTED = 1, MACRO_SAFETY = 2 };
@@ -76,6 +80,8 @@ typedef struct {
     void (*abort_macro)(void *ctx);
     void (*get_status)(void *ctx, link_status_t *out);
     void (*reboot)(void *ctx, bool bootsel);  // called after the ACK has been written
+    bool (*bt_pair)(void *ctx, uint8_t seconds);  // 0 closes the window; false: no Bluetooth on this board
+    bool (*bt_forget)(void *ctx);  // false: no Bluetooth on this board
 } link_ops_t;
 
 typedef struct {

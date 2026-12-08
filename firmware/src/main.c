@@ -3,10 +3,14 @@
 // - USB: Pro Controller descriptors + handshake (procon.c), input report every 8 ms or on any state change.
 // - UART0 (GP0 TX, GP1 RX, 1 Mbaud): framed protocol (link.c) -- SET_STATE, MACRO_LOAD/RUN/ABORT, STATUS, logs.
 // - Keyframe player (player.c) plays brain macros and the built-in BOOTSEL test sequences on the microsecond clock.
+// - Bluetooth (bt_host.c, Pico W / Pico 2 W): a paired controller in Switch mode adds its input to the brain's
+//   while no macro plays. Hold BOOTSEL 3 s (or `nsctl pair`) to pair one.
 // - Safety: if the brain goes quiet for 2 s and nothing is playing, everything is released. Watchdog 1 s.
 #include <string.h>
 
 #include "bootsel.h"
+#include "bt_host.h"
+#include "gamepad.h"
 #include "hardware/watchdog.h"
 #include "link.h"
 #include "log.h"
@@ -25,12 +29,14 @@
 #define REPORT_INTERVAL_US 8000  // 0x30 keepalive, same as the Python/Go ports
 #define BUTTON_POLL_US 20000  // BOOTSEL poll period (each poll briefly pauses flash access)
 #define BUTTON_GAP_US 700000  // presses closer together than this count as one multi-press
+#define BUTTON_PAIR_HOLD_US 3000000  // holding BOOTSEL this long opens a Bluetooth pairing window
 #define STATS_INTERVAL_US 60000000
 #define WATCHDOG_MS 1000
 #define LOG_RESERVE 2048  // TX bytes kept free for protocol replies
 #define REBOOT_MAGIC 0x6e734354  // in watchdog scratch[0]: the reboot was asked for
 
-static procon_t s_pc;
+static procon_t s_pc;  // s_pc.input is what the Switch sees: s_brain, plus the Bluetooth controller when idle
+static procon_input_t s_brain;  // SET_STATE / the playing macro
 static player_t s_player;
 static link_t s_link;
 static bool s_input_dirty;
@@ -53,14 +59,24 @@ static inline uint8_t timer_byte(uint64_t now_us) {
 }
 
 static bool input_neutral(void) {
-    const procon_input_t *in = &s_pc.input;
+    const procon_input_t *in = &s_brain;
     return in->buttons == 0 && in->lx == PROCON_STICK_CENTER && in->ly == PROCON_STICK_CENTER &&
            in->rx == PROCON_STICK_CENTER && in->ry == PROCON_STICK_CENTER;
 }
 
 static void set_input(const procon_input_t *in) {
-    if (memcmp(&s_pc.input, in, sizeof(*in)) != 0) {
-        s_pc.input = *in;
+    s_brain = *in;
+}
+
+// What the Switch sees. A playing macro owns the controller outright, so a bumped Bluetooth button can't spoil it.
+static void compose_input(void) {
+    procon_input_t out = s_brain;
+    if (!s_player.running) {
+        procon_input_t pad = bt_host_input();
+        out = gamepad_merge(&s_brain, &pad);
+    }
+    if (memcmp(&s_pc.input, &out, sizeof(out)) != 0) {
+        s_pc.input = out;
         s_input_dirty = true;  // send a report now instead of waiting for the keepalive
     }
 }
@@ -116,10 +132,13 @@ static void led_set(bool on) {
 //   slow blink (1 Hz)        configured, waiting for the Switch to start input reports
 //   solid, off during press  input reports flowing (blinks off whenever a button is held)
 //   short flash every 2 s    USB suspended (console asleep)
+//   double flash every 1 s   Bluetooth pairing window open
 static void led_task(uint64_t now_us) {
     uint32_t ms = (uint32_t)(now_us / 1000);
     bool on;
-    if (tud_suspended()) {
+    if (bt_host_pairing()) {
+        on = ms % 1000 < 100 || (ms % 1000 >= 200 && ms % 1000 < 300);
+    } else if (tud_suspended()) {
         on = ms % 2000 < 50;
     } else if (!tud_mounted()) {
         on = (ms / 100) % 2;
@@ -230,7 +249,7 @@ static void stop_playing(uint8_t result, const char *why) {
         return;
     }
     log_printf("macro: '%s' stopped (%s)", s_player.seq->name, why);
-    player_stop(&s_player, &s_pc.input);
+    player_stop(&s_player, &s_brain);
     s_input_dirty = true;
     if (s_brain_macro >= 0) {
         link_send_macro_done(&s_link, (uint16_t)s_brain_macro, result, s_macro_start_us,
@@ -247,9 +266,7 @@ static void player_task(uint64_t now_us) {
         stop_playing(MACRO_ABORTED, "Switch connection lost");
         return;
     }
-    if (player_update(&s_player, now_us, &s_pc.input)) {
-        s_input_dirty = true;  // send the new state immediately
-    }
+    player_update(&s_player, now_us, &s_brain);  // compose_input() sends any change immediately
     if (!s_player.running) {
         if (s_brain_macro >= 0) {
             link_send_macro_done(&s_link, (uint16_t)s_brain_macro, MACRO_COMPLETED, s_macro_start_us,
@@ -302,6 +319,8 @@ static uint8_t status_flags(void) {
     f |= (s_pc.reports_enabled && tud_ready() && s_now_us - s_last_report_us < 100000) ? STATUS_REPORTS_FLOWING : 0;
     f |= s_player.running ? STATUS_MACRO_RUNNING : 0;
     f |= s_safety_active ? STATUS_SAFETY_RELEASE : 0;
+    f |= bt_host_connected() ? STATUS_BT_CONNECTED : 0;
+    f |= bt_host_pairing() ? STATUS_BT_PAIRING : 0;
     return f;
 }
 
@@ -327,7 +346,18 @@ static void link_reboot(void *ctx, bool bootsel) {
     }
 }
 
-static const link_ops_t LINK_OPS = {link_write, link_set_state, link_run, link_abort, link_status, link_reboot};
+static bool link_bt_pair(void *ctx, uint8_t seconds) {
+    (void)ctx;
+    return bt_host_pair(seconds);
+}
+
+static bool link_bt_forget(void *ctx) {
+    (void)ctx;
+    return bt_host_forget();
+}
+
+static const link_ops_t LINK_OPS = {link_write,  link_set_state, link_run,     link_abort,
+                                    link_status, link_reboot,    link_bt_pair, link_bt_forget};
 
 static void link_task(uint64_t now_us) {
     uint8_t buf[256];
@@ -395,6 +425,12 @@ static void button_task(uint64_t now_us) {
             presses = 0;
         }
     }
+    if (pressed && presses == 1 && now_us - last_edge_us >= BUTTON_PAIR_HOLD_US) {
+        if (!bt_host_pair(BT_PAIR_DEFAULT_S)) {
+            log_printf("bt: no Bluetooth on this board");
+        }
+        presses = -1;  // a hold is not a press: swallow it until release
+    }
     if (!pressed && presses > 0 && now_us - last_edge_us > BUTTON_GAP_US) {
         on_presses(presses);
         presses = 0;
@@ -430,6 +466,10 @@ int main(void) {
 
     led_init();
     procon_init(&s_pc);
+    s_brain = s_pc.input;
+    if (s_led_ok && !bt_host_init()) {
+        log_printf("bt: not available on this board");
+    }
     tud_init(0);
     watchdog_enable(WATCHDOG_MS, true);
 
@@ -439,8 +479,10 @@ int main(void) {
         tud_task();
         usb_tx_task(now_us);
         link_task(now_us);
+        bt_host_task(now_us);
         button_task(now_us);
         player_task(now_us);
+        compose_input();
         usb_tx_task(now_us);  // push a state change immediately rather than next iteration
         status_task();
         led_task(now_us);

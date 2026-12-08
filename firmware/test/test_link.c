@@ -27,8 +27,9 @@ void procon_log(const char *fmt, ...) {
 static struct {
     uint8_t out[8192];
     size_t out_len;
-    int set_state_calls, run_calls, abort_calls, reboots;
-    bool bootsel, running;
+    int set_state_calls, run_calls, abort_calls, reboots, forgets;
+    bool bootsel, running, no_bluetooth;
+    int pair_seconds;
     procon_input_t state;
     const sequence_t *seq;
     uint16_t macro_id;
@@ -76,7 +77,17 @@ static void reboot(void *ctx, bool bootsel) {
     dev.reboots++;
     dev.bootsel = bootsel;
 }
-static const link_ops_t OPS = {w, set_state, run_macro, abort_macro, get_status, reboot};
+static bool bt_pair(void *ctx, uint8_t seconds) {
+    (void)ctx;
+    dev.pair_seconds = seconds;
+    return !dev.no_bluetooth;
+}
+static bool bt_forget(void *ctx) {
+    (void)ctx;
+    dev.forgets++;
+    return !dev.no_bluetooth;
+}
+static const link_ops_t OPS = {w, set_state, run_macro, abort_macro, get_status, reboot, bt_pair, bt_forget};
 
 static link_t *fresh(void) {
     static link_t link;
@@ -259,6 +270,30 @@ static void test_safety_and_reboot(void) {
     EXPECT(m.payload[0] == ACK_OK && dev.reboots == 1 && dev.bootsel, "reboot to bootloader after ACK");
 }
 
+static void test_bluetooth(void) {
+    link_t *link = fresh();
+    dev.pair_seconds = -1;
+    uint8_t secs = 45;
+    msg_t m = send(link, MSG_BT_PAIR, 1, &secs, 1);
+    EXPECT(m.ok && m.type == MSG_ACK && m.payload[0] == ACK_OK && dev.pair_seconds == 45, "pair for 45 s");
+    secs = 0;
+    m = send(link, MSG_BT_PAIR, 2, &secs, 1);
+    EXPECT(m.payload[0] == ACK_OK && dev.pair_seconds == 0, "0 closes the window");
+    m = send(link, MSG_BT_PAIR, 3, NULL, 0);
+    EXPECT(m.payload[0] == ACK_BAD_ARG, "pair needs its seconds byte");
+    m = send(link, MSG_BT_FORGET, 4, NULL, 0);
+    EXPECT(m.payload[0] == ACK_OK && dev.forgets == 1, "forget");
+    m = send(link, MSG_BT_FORGET, 4, NULL, 0);
+    EXPECT(m.payload[0] == ACK_OK && dev.forgets == 1, "a resend doesn't forget twice");
+
+    dev.no_bluetooth = true;
+    secs = 10;
+    m = send(link, MSG_BT_PAIR, 5, &secs, 1);
+    EXPECT(m.payload[0] == ACK_NOT_READY, "no radio: NOT_READY");
+    m = send(link, MSG_BT_FORGET, 6, NULL, 0);
+    EXPECT(m.payload[0] == ACK_NOT_READY, "no radio: forget NOT_READY");
+}
+
 static void test_hello_resets_dedupe(void) {
     link_t *link = fresh();
     send(link, MSG_PING, 1, NULL, 0);
@@ -292,6 +327,7 @@ int main(void) {
     test_robustness();
     test_safety_and_reboot();
     test_hello_resets_dedupe();
+    test_bluetooth();
     test_unsolicited();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
