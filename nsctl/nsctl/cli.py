@@ -1,6 +1,7 @@
 """`nsctl`: poke the Pico from a terminal.
 
-nsctl status | ping | monitor | press A [B ...] [--hold 0.1] | reboot [--bootsel] | ports
+nsctl status | ping | monitor | press A [B ...] [--hold 0.1] | pair [--seconds 60] [--stop] | forget
+      | reboot [--bootsel] | ports
 """
 
 from __future__ import annotations
@@ -14,7 +15,7 @@ import click
 from loguru import logger
 
 from nsctl.client import LinkError, Pico
-from nsctl.protocol import NEUTRAL, Keyframe, State, button_bits
+from nsctl.protocol import FLAG_BT_CONNECTED, FLAG_BT_PAIRING, NEUTRAL, Keyframe, State, button_bits
 
 PORT_PATTERNS = ("*Debug_Probe*", "*CP210*", "*FT232*", "*FTDI*", "*USB-Serial*", "*UART*")
 
@@ -138,6 +139,53 @@ def press(ctx: click.Context, buttons: tuple[str, ...], hold: float, repeat: int
         click.echo(
             f"{'+'.join(b.upper() for b in buttons)} x{repeat}: {done.result} in {done.duration_us / 1000:.1f} ms"
         )
+
+
+@main.command()
+@click.option("--seconds", default=60, show_default=True, type=click.IntRange(1, 255), help="Pairing window.")
+@click.option("--stop", is_flag=True, help="Close an open pairing window instead.")
+@click.pass_context
+def pair(ctx: click.Context, seconds: int, stop: bool) -> None:
+    """Pair a Bluetooth controller (Switch mode) with the Pico, and wait until it connects."""
+    with connect(ctx, on_log=lambda text: text.startswith("bt:") and click.echo(text)) as pico:
+        if not stop and pico.status().flags & FLAG_BT_CONNECTED:
+            raise click.ClickException(
+                "a controller is already connected; switch it off (or `nsctl forget`) to pair another"
+            )
+        try:
+            pico.bt_pair(0 if stop else seconds)
+        except LinkError as e:
+            raise click.ClickException(str(e)) from None
+        if stop:
+            click.echo("pairing window closed")
+            return
+        click.echo(
+            f"pairing for {seconds} s: put the controller in pairing mode now "
+            "(8BitDo: Switch mode (START+Y), then hold the pair button 3 s)"
+        )
+        deadline = time.monotonic() + seconds + 2
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            flags = pico.status().flags
+            if flags & FLAG_BT_CONNECTED:
+                click.echo("controller connected; it reconnects by itself from now on (press any button to wake it)")
+                return
+            if not flags & FLAG_BT_PAIRING:
+                break
+        raise click.ClickException("no controller paired (is it in pairing mode, and in Switch mode?)")
+
+
+@main.command()
+@click.confirmation_option(prompt="Forget every Bluetooth controller paired with the Pico?")
+@click.pass_context
+def forget(ctx: click.Context) -> None:
+    """Disconnect and forget all paired Bluetooth controllers."""
+    with connect(ctx) as pico:
+        try:
+            pico.bt_forget()
+        except LinkError as e:
+            raise click.ClickException(str(e)) from None
+    click.echo("forgot all paired controllers")
 
 
 @main.command()

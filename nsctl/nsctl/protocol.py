@@ -25,6 +25,7 @@ HELLO, PING, GET_STATUS, SET_STATE, MACRO_LOAD, MACRO_RUN, ABORT, REBOOT = (
     0x22,
     0x30,
 )
+BT_PAIR, BT_FORGET = 0x40, 0x41  # Bluetooth controller pairing (Pico W / Pico 2 W)
 # Pico -> brain
 ACK, HELLO_REPLY, STATUS, MACRO_DONE, BOOT, STATUS_CHANGED, LOG = 0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x8F
 
@@ -37,7 +38,17 @@ ACK_NAMES = {
     5: "MACRO_INCOMPLETE",
     6: "NOT_READY",
 }
-FLAG_NAMES = ["usb-mounted", "suspended", "handshake-done", "reports-flowing", "macro-running", "safety-release"]
+FLAG_NAMES = [
+    "usb-mounted",
+    "suspended",
+    "handshake-done",
+    "reports-flowing",
+    "macro-running",
+    "safety-release",
+    "bt-controller",
+    "bt-pairing",
+]
+FLAG_BT_CONNECTED, FLAG_BT_PAIRING = 1 << 6, 1 << 7
 RESULT_NAMES = {0: "completed", 1: "aborted", 2: "safety"}
 RESET_NAMES = {0: "power-on", 1: "watchdog", 2: "reboot-command"}
 

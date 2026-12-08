@@ -18,7 +18,7 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 ## Design (settled; don't re-litigate without a reason)
 
 - **Controller = Raspberry Pi Pico 2 W** (any RP2040/RP2350 Pico builds), C firmware, Pro Controller over USB
-  (VID `057e`, PID `2009`). The Pico's Wi-Fi is not used.
+  (VID `057e`, PID `2009`). The Pico's Wi-Fi is not used; its Bluetooth pairs a physical controller (below).
 - **Brain ↔ Pico link = UART** at 1 Mbaud, framed with COBS + CRC16. No network, no gRPC/protobuf.
 - **Macros are compiled on the brain into a flat keyframe timeline**; the Pico only plays it on its hardware timer.
   Everything timing-critical is on the Pico, all logic in Python on the brain.
@@ -54,6 +54,13 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   grouped minor/patch, lock file maintenance, Pico SDK custom manager). The protocol spec moved here from the
   ns-automation coordination repo (now retired) and was corrected to match the code.
 
+- 2026-12-08: Bluetooth controller passthrough on the Pico itself (BTstack Classic HID host on the CYW43, polled
+  from the main loop, `src/bt_host.c` + hardware-free `src/gamepad.c`). Chosen over an `nsctl gamepad` on the brain so
+  no PC is in the loop. Controllers must be in Switch mode (Pro Controller reports; the Pico asks for full 0x30
+  reports). Input merges with the brain's only while no macro plays. Protocol v1 gained `BT_PAIR` (0x40),
+  `BT_FORGET` (0x41) and status bits 6/7 without a version bump (additive; old nsctl ignores them). nsctl: `pair`,
+  `forget`. Built and unit-tested only; not yet tried with a controller on the Pico.
+
 ## Open items
 
 - Remove the gRPC era from `main`: `ns_controller/`, protos, `bin/install.sh` + USB gadget script, the root
@@ -67,7 +74,9 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   poll; compare `bInterval` 1 vs 8 on both consoles.
 - Burn-in: press every button on **System Settings → Controllers → Test Input Devices** and verify via the capture
   card, then a 24 h reset loop.
-- Gamepad passthrough in the nsctl CLI (`nsctl gamepad /dev/input/eventX`) was planned; not built.
+- Bluetooth controller: first hardware test (pair the 8BitDo, `E4:17:D8:E9:9C:13`, currently paired to quasar),
+  check stick ranges and Y direction (the 0x3F fallback path is unverified), and whether a hunt's USB timing suffers
+  while the radio is on.
 
 ## Working rules
 

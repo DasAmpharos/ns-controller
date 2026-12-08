@@ -10,6 +10,9 @@ input reports. **Press the Pico's BOOTSEL button to play a built-in test** (see 
 | `src/procon_data.c` | HID report descriptor + SPI flash pages, generated from the old gadget/Python sources |
 | `src/usb_descriptors.c` | Device/config/string descriptors (VID `057e`, PID `2009`) |
 | `src/main.c` | Main loop: TinyUSB, reply queue, 8 ms input reports, BOOTSEL tests, LED, watchdog |
+| `src/bt_host.c` | Bluetooth Classic HID host (BTstack, Pico W / Pico 2 W only): pairing, reconnects, controller input |
+| `src/gamepad.c` | A Switch-mode Bluetooth controller from the host side: report parsing, setup subcommands, input merge. Hardware-free |
+| `src/btstack_config.h` | BTstack sizing for one HID host connection; link keys in the last 8 KB of flash |
 | `src/player.c` | Keyframe player (hardware-free); plays the test sequences now, brain macros in Phase 2 |
 | `sequences/*.txt` | Test sequences in nxbt macro format, compiled at build time by `tools/macro2c.py` |
 | `src/log.c` | Non-blocking UART log (ring buffer, never stalls USB) |
@@ -17,12 +20,12 @@ input reports. **Press the Pico's BOOTSEL button to play a built-in test** (see 
 
 ## Build
 
-Needs `gcc-arm-none-eabi`, `cmake`, and the Pico SDK 2.2.0 with the `tinyusb` and `cyw43-driver` submodules.
+Needs `gcc-arm-none-eabi`, `cmake`, and the Pico SDK with the `tinyusb`, `cyw43-driver` and `btstack` submodules.
 CMake finds the SDK at `$PICO_SDK_PATH` or `~/.pico-sdk/sdk/2.2.0`:
 
 ```sh
 git clone --depth 1 --branch 2.2.0 https://github.com/raspberrypi/pico-sdk ~/.pico-sdk/sdk/2.2.0
-git -C ~/.pico-sdk/sdk/2.2.0 submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver
+git -C ~/.pico-sdk/sdk/2.2.0 submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver lib/btstack
 
 cmake -S . -B build-pico2w -DPICO_BOARD=pico2_w && cmake --build build-pico2w -j   # Pico 2 W
 cmake -S . -B build && cmake --build build -j     # Pico W (default); pico / pico2 for boards without wireless
@@ -49,6 +52,24 @@ Once the LED is solid (connected to the Switch), tap the BOOTSEL button:
 Any press while a sequence is playing stops it and releases everything. The log shows `test: playing ...` and
 `test: ... done`. To add a sequence, drop an nxbt-format file into `sequences/` (number prefix = press count) and
 rebuild.
+
+## Bluetooth controller (Pico W / Pico 2 W)
+
+The Pico can pair with a Bluetooth controller in **Switch mode** (an 8BitDo, or a real Pro Controller) and pass its
+input on to the Switch, mixed with the brain's: while no brain macro plays, its buttons are ORed in and a deflected
+stick wins. While a macro plays, the controller is ignored.
+
+To pair: open a pairing window, then put the controller in pairing mode (8BitDo: switch on in Switch mode with
+START+Y, then hold the pair button 3 s). The Pico connects to the first gamepad it finds and remembers it in flash.
+
+- `nsctl pair` (waits up to 60 s and says when the controller connects), or
+- hold **BOOTSEL** for 3 s (the LED double-flashes while the window is open), or
+- nothing at all on first boot: while no controller is paired, a 60 s window opens by itself.
+
+A controller paired with another host (a PC, the Switch) has to be paired again with the Pico; most 8BitDo pads
+remember one host per mode. Afterwards it reconnects by itself when switched on. Only paired controllers are accepted,
+and only one at a time. `nsctl forget` drops all of them. The log shows `bt: ...` lines for each step
+(`nsctl monitor`).
 
 ## Logs (strongly recommended)
 
@@ -77,6 +98,7 @@ The first line after a hang says `rebooted by WATCHDOG`.
 | Slow blink (1 Hz) | Configured, waiting for the Switch to start input reports (handshake stuck?) |
 | Solid | Input reports flowing; blinks off while a test holds a button |
 | Short flash every 2 s | USB suspended (console asleep) |
+| Double flash every 1 s | Bluetooth pairing window open |
 
 ## Player 1
 

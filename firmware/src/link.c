@@ -306,6 +306,16 @@ static void handle(link_t *link, const uint8_t *frame, size_t len) {
         ack(link, seq, ACK_OK);
         link->ops->reboot(link->ctx, plen >= 1 && p[0] == 1);
         break;
+    case MSG_BT_PAIR:
+        if (plen != 1) {
+            ack(link, seq, ACK_BAD_ARG);
+            break;
+        }
+        ack(link, seq, link->ops->bt_pair(link->ctx, p[0]) ? ACK_OK : ACK_NOT_READY);
+        break;
+    case MSG_BT_FORGET:
+        ack(link, seq, link->ops->bt_forget(link->ctx) ? ACK_OK : ACK_NOT_READY);
+        break;
     default:
         ack(link, seq, ACK_UNKNOWN_TYPE);
         break;

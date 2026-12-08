@@ -252,6 +252,19 @@ class Pico:
     def reboot(self, bootsel: bool = False) -> None:
         self._ack(p.REBOOT, bytes([1 if bootsel else 0]))
 
+    def bt_pair(self, seconds: int = 60) -> None:
+        """Open a Bluetooth pairing window (0 closes it). The Pico connects to the first controller it finds."""
+        if not 0 <= seconds <= 255:
+            raise ValueError("seconds must be 0..255")
+        try:
+            self._ack(p.BT_PAIR, bytes([seconds]))
+        except LinkError as e:
+            raise LinkError(f"{e} (no Bluetooth: needs a Pico W / Pico 2 W build)") from None
+
+    def bt_forget(self) -> None:
+        """Disconnect the Bluetooth controller and forget every paired one."""
+        self._ack(p.BT_FORGET)
+
     def start(self, keyframes: list[Keyframe]) -> int:
         """Upload a macro and start it; returns its id. The Pico plays it on its own clock."""
         if not keyframes:

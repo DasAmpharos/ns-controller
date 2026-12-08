@@ -1,0 +1,190 @@
+#include "gamepad.h"
+
+#include <string.h>
+
+#define SETUP_RETRY_US 100000
+#define SETUP_TRIES 5
+
+// Buttons a controller's full report may set that we pass on (drops SL/SR and the charging-grip bit).
+#define KNOWN_BUTTONS                                                                                                  \
+    (PROCON_BTN_Y | PROCON_BTN_X | PROCON_BTN_B | PROCON_BTN_A | PROCON_BTN_R | PROCON_BTN_ZR | PROCON_BTN_MINUS |     \
+     PROCON_BTN_PLUS | PROCON_BTN_RSTICK | PROCON_BTN_LSTICK | PROCON_BTN_HOME | PROCON_BTN_CAPTURE |                  \
+     PROCON_BTN_DOWN | PROCON_BTN_UP | PROCON_BTN_RIGHT | PROCON_BTN_LEFT | PROCON_BTN_L | PROCON_BTN_ZL)
+
+// Sent once per connection, each after the previous one is acknowledged (or retried out).
+static const struct {
+    uint8_t subcmd;
+    uint8_t arg;
+} SETUP[] = {
+    {0x03, 0x30},  // input report mode: full 0x30 reports, streamed
+    {0x30, 0x01},  // player lights: player 1 (the controller stops blinking its search pattern)
+};
+#define SETUP_COUNT (sizeof(SETUP) / sizeof(SETUP[0]))
+
+static const procon_input_t NEUTRAL = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
+                                       PROCON_STICK_CENTER};
+
+bool gamepad_cod_matches(uint32_t cod) {
+    uint8_t major = (cod >> 8) & 0x1F;
+    uint8_t minor = (cod >> 2) & 0x0F;  // peripheral minor class, low bits: 1 joystick, 2 gamepad
+    return major == 0x05 && (minor == 0x01 || minor == 0x02);
+}
+
+static void unpack_stick(const uint8_t *p, uint16_t *x, uint16_t *y) {
+    *x = (uint16_t)(p[0] | (p[1] & 0x0F) << 8);
+    *y = (uint16_t)(p[1] >> 4 | p[2] << 4);
+}
+
+static uint16_t flip_y(uint16_t v) {
+    return v == 0 ? 0xFFF : (uint16_t)(0x1000 - v);  // keeps the centre at 0x800
+}
+
+// Simple HID mode (0x3F), what a Pro Controller sends before it is told to switch to full reports.
+static void parse_simple(const uint8_t *buf, procon_input_t *out) {
+    static const struct {
+        uint8_t byte, bit;
+        uint32_t button;
+    } MAP[] = {
+        {1, 0, PROCON_BTN_B},      {1, 1, PROCON_BTN_A},       {1, 2, PROCON_BTN_Y},      {1, 3, PROCON_BTN_X},
+        {1, 4, PROCON_BTN_L},      {1, 5, PROCON_BTN_R},       {1, 6, PROCON_BTN_ZL},     {1, 7, PROCON_BTN_ZR},
+        {2, 0, PROCON_BTN_MINUS},  {2, 1, PROCON_BTN_PLUS},    {2, 2, PROCON_BTN_LSTICK}, {2, 3, PROCON_BTN_RSTICK},
+        {2, 4, PROCON_BTN_HOME},   {2, 5, PROCON_BTN_CAPTURE},
+    };
+    // Hat: 0 = up, clockwise in eighths, 8 = centred.
+    static const uint32_t HAT[8] = {
+        PROCON_BTN_UP,
+        PROCON_BTN_UP | PROCON_BTN_RIGHT,
+        PROCON_BTN_RIGHT,
+        PROCON_BTN_DOWN | PROCON_BTN_RIGHT,
+        PROCON_BTN_DOWN,
+        PROCON_BTN_DOWN | PROCON_BTN_LEFT,
+        PROCON_BTN_LEFT,
+        PROCON_BTN_UP | PROCON_BTN_LEFT,
+    };
+    out->buttons = 0;
+    for (size_t i = 0; i < sizeof(MAP) / sizeof(MAP[0]); i++) {
+        if (buf[MAP[i].byte] & (1u << MAP[i].bit)) {
+            out->buttons |= MAP[i].button;
+        }
+    }
+    if (buf[3] < 8) {
+        out->buttons |= HAT[buf[3]];
+    }
+    // 16-bit axes, centre 0x8000, Y growing downwards (HID convention); the Switch wants 12-bit, Y up.
+    uint16_t axes[4];
+    for (int i = 0; i < 4; i++) {
+        axes[i] = (uint16_t)((buf[4 + 2 * i] | buf[5 + 2 * i] << 8) >> 4);
+    }
+    out->lx = axes[0];
+    out->ly = flip_y(axes[1]);
+    out->rx = axes[2];
+    out->ry = flip_y(axes[3]);
+}
+
+bool gamepad_parse_report(const uint8_t *buf, size_t len, procon_input_t *out) {
+    if (len >= 12 && (buf[0] == 0x30 || buf[0] == 0x21)) {
+        // Same layout we send the Switch: [1] timer, [2] battery, [3..5] buttons, [6..8] left, [9..11] right.
+        out->buttons = ((uint32_t)buf[3] | (uint32_t)buf[4] << 8 | (uint32_t)buf[5] << 16) & KNOWN_BUTTONS;
+        unpack_stick(buf + 6, &out->lx, &out->ly);
+        unpack_stick(buf + 9, &out->rx, &out->ry);
+        return true;
+    }
+    if (len >= 12 && buf[0] == 0x3F) {
+        parse_simple(buf, out);
+        return true;
+    }
+    return false;
+}
+
+void gamepad_connected(gamepad_t *pad, uint64_t now_us) {
+    memset(pad, 0, sizeof(*pad));
+    pad->connected = true;
+    pad->input = NEUTRAL;
+    pad->last_report_us = now_us;
+}
+
+void gamepad_disconnected(gamepad_t *pad) {
+    pad->connected = false;
+    pad->full_mode = false;
+    pad->input = NEUTRAL;
+}
+
+void gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len, uint64_t now_us) {
+    if (!pad->connected || len == 0) {
+        return;
+    }
+    if (buf[0] == 0x21 && len >= 15 && pad->setup_step < SETUP_COUNT && pad->setup_tries > 0 &&
+        buf[14] == SETUP[pad->setup_step].subcmd && (buf[13] & 0x80)) {
+        pad->setup_step++;  // acknowledged: next subcommand
+        pad->setup_tries = 0;
+    }
+    procon_input_t in;
+    if (gamepad_parse_report(buf, len, &in)) {
+        pad->input = in;
+        pad->last_report_us = now_us;
+        if (buf[0] == 0x30) {
+            pad->full_mode = true;
+        }
+    }
+}
+
+size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX]) {
+    if (!pad->connected) {
+        return 0;
+    }
+    if (pad->full_mode && now_us - pad->last_report_us > GAMEPAD_STALE_US) {
+        pad->input = NEUTRAL;  // a held button can't stick if the controller drops off without a disconnect
+    }
+    if (pad->setup_step >= SETUP_COUNT) {
+        return 0;
+    }
+    if (pad->setup_tries > 0 && now_us - pad->setup_sent_us < SETUP_RETRY_US) {
+        return 0;
+    }
+    if (pad->setup_tries >= SETUP_TRIES) {
+        pad->setup_step++;  // never acknowledged; carry on (0x3F reports still work)
+        pad->setup_tries = 0;
+        if (pad->setup_step >= SETUP_COUNT) {
+            return 0;
+        }
+    }
+    static const uint8_t RUMBLE_NEUTRAL[8] = {0x00, 0x01, 0x40, 0x40, 0x00, 0x01, 0x40, 0x40};
+    out[0] = pad->counter;
+    pad->counter = (uint8_t)((pad->counter + 1) & 0x0F);
+    memcpy(out + 1, RUMBLE_NEUTRAL, sizeof(RUMBLE_NEUTRAL));
+    out[9] = SETUP[pad->setup_step].subcmd;
+    out[10] = SETUP[pad->setup_step].arg;
+    pad->setup_tries++;
+    pad->setup_sent_us = now_us;
+    return 11;
+}
+
+void gamepad_send_failed(gamepad_t *pad) {
+    if (pad->setup_tries > 0) {
+        pad->setup_tries--;
+    }
+}
+
+procon_input_t gamepad_input(const gamepad_t *pad) {
+    return pad->connected ? pad->input : NEUTRAL;
+}
+
+static bool deflected(uint16_t x, uint16_t y) {
+    int dx = (int)x - PROCON_STICK_CENTER, dy = (int)y - PROCON_STICK_CENTER;
+    return dx > GAMEPAD_STICK_DEADZONE || dx < -GAMEPAD_STICK_DEADZONE || dy > GAMEPAD_STICK_DEADZONE ||
+           dy < -GAMEPAD_STICK_DEADZONE;
+}
+
+procon_input_t gamepad_merge(const procon_input_t *brain, const procon_input_t *pad) {
+    procon_input_t out = *brain;
+    out.buttons |= pad->buttons;
+    if (deflected(pad->lx, pad->ly)) {
+        out.lx = pad->lx;
+        out.ly = pad->ly;
+    }
+    if (deflected(pad->rx, pad->ry)) {
+        out.rx = pad->rx;
+        out.ry = pad->ry;
+    }
+    return out;
+}
