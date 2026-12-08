@@ -40,6 +40,10 @@ This needs the gRPC-era `ns_controller` package.
 Hold **BOOTSEL** while plugging the Pico into a computer. It mounts as `RP2350` (Pico 2 W) or `RPI-RP2` (Pico W).
 Copy the matching `ns_controller_fw.uf2` onto it and it reboots into the firmware.
 
+No toolchain needed: every CI run keeps the built firmware as artifacts, `ns_controller_fw-pico2_w` and
+`ns_controller_fw-pico_w` (the `.uf2`, plus the `.elf` for flashing over SWD with the Debug Probe). Download one from
+the run's summary page, or `gh run download <run-id> -n ns_controller_fw-pico2_w`.
+
 ## Test sequences (BOOTSEL)
 
 Once the LED is solid (connected to the Switch), tap the BOOTSEL button:

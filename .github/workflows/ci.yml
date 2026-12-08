@@ -3,6 +3,7 @@ name: CI
 # What a dependency update can break, checked before Renovate merges it (renovate.json5): both uv
 # projects' locked installs, nsctl's lint, the firmware's host tests, and the firmware itself built
 # against the Pico SDK version firmware/CMakeLists.txt names. Nothing here needs a Pico or a console.
+# Each firmware build is kept as a workflow artifact (ns_controller_fw-<board>: .uf2 to flash, .elf for SWD).
 
 on:
   push:
@@ -73,3 +74,11 @@ jobs:
           cmake -S . -B build -DPICO_BOARD=${{ matrix.board }}
           cmake --build build -j
           test -s build/ns_controller_fw.uf2
+      - name: Upload firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: ns_controller_fw-${{ matrix.board }}
+          path: |
+            firmware/build/ns_controller_fw.uf2
+            firmware/build/ns_controller_fw.elf
+          if-no-files-found: error
