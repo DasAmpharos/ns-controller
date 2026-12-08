@@ -28,6 +28,13 @@ if (NOT GIT_HASH)
     set(GIT_HASH 0)
 endif ()
 
+# Poll-timing experiments (see README "USB poll timing"). Defaults match a genuine Pro Controller.
+set(NSC_EP_IN_INTERVAL_MS 8 CACHE STRING "bInterval of the input (IN) endpoint, in ms (1-255)")
+option(NSC_POLL_PROBE "Keep an input report queued at every poll, to measure the host's real poll interval" OFF)
+if (NOT NSC_EP_IN_INTERVAL_MS MATCHES "^[0-9]+$" OR NSC_EP_IN_INTERVAL_MS LESS 1 OR NSC_EP_IN_INTERVAL_MS GREATER 255)
+    message(FATAL_ERROR "NSC_EP_IN_INTERVAL_MS must be 1-255, not '${NSC_EP_IN_INTERVAL_MS}'")
+endif ()
+
 # Test sequences: nxbt-format macros compiled to keyframe tables (BOOTSEL press count = file order).
 file(GLOB SEQUENCE_FILES CONFIGURE_DEPENDS ${CMAKE_CURRENT_LIST_DIR}/sequences/*.txt)
 list(SORT SEQUENCE_FILES)
@@ -53,7 +60,8 @@ add_executable(ns_controller_fw
     ${CMAKE_CURRENT_BINARY_DIR}/generated/sequences.h)
 target_include_directories(ns_controller_fw PRIVATE src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_compile_definitions(ns_controller_fw PRIVATE FW_VERSION="${FW_VERSION}" FW_HASH=0x${GIT_HASH}
-                           PICO_BOARD="${PICO_BOARD}")
+                           PICO_BOARD="${PICO_BOARD}" EP_IN_INTERVAL_MS=${NSC_EP_IN_INTERVAL_MS}
+                           $<$<BOOL:${NSC_POLL_PROBE}>:POLL_PROBE=1>)
 target_compile_options(ns_controller_fw PRIVATE -Wall -Wextra)
 target_link_libraries(ns_controller_fw PRIVATE pico_stdlib pico_bootrom hardware_uart hardware_watchdog tinyusb_device)
 if (PICO_CYW43_SUPPORTED)

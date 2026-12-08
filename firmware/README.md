@@ -29,6 +29,28 @@ cmake -S . -B build && cmake --build build -j     # Pico W (default); pico / pic
 cmake -S test -B build-test && cmake --build build-test && ctest --test-dir build-test --output-on-failure
 ```
 
+### USB poll timing
+
+Every build logs a `usb timing` line (every 60 s, or every 10 s in a probe build) with min/avg/max in microseconds:
+
+- `gap`: time between transfers the host completed.
+- `wait`: time from queueing a report until the host took it. This is the extra delay an input change can pick up
+  before the Switch sees it.
+- `loop`: main loop iteration time. The two numbers above are only accurate to within this much.
+
+Two CMake options are there for experiments. The defaults match a genuine Pro Controller:
+
+```sh
+# Probe build: keeps a report queued at every poll, so `gap` = the host's real poll interval.
+# Responds to inputs about one poll later than normal; don't hunt with it.
+cmake -S . -B build-probe -DPICO_BOARD=pico2_w -DNSC_POLL_PROBE=ON && cmake --build build-probe -j
+# Ask for 1 ms input polling (the OUT endpoint stays at 8 ms). Check `gap` to see whether the console honours it.
+cmake -S . -B build-probe1 -DPICO_BOARD=pico2_w -DNSC_POLL_PROBE=ON -DNSC_EP_IN_INTERVAL_MS=1 && cmake --build build-probe1 -j
+```
+
+The first log line names the build, for example `(pico2_w, IN bInterval 1 ms, POLL_PROBE)`. Watch it with
+`nsctl monitor`.
+
 Regenerate the golden vectors with `../../ns-shiny-hunter/.venv/bin/python test/gen_vectors.py > test/vectors.h`.
 This needs the gRPC-era `ns_controller` package.
 

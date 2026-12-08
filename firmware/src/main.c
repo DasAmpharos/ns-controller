@@ -30,6 +30,19 @@
 #define LOG_RESERVE 2048  // TX bytes kept free for protocol replies
 #define REBOOT_MAGIC 0x6e734354  // in watchdog scratch[0]: the reboot was asked for
 
+// USB timing measurement (logged as "usb timing"). POLL_PROBE builds keep an input report queued at all times, so
+// every IN poll completes a transfer and the gap between completions is the host's real poll interval. Normal builds
+// queue a report only on a change or the 8 ms keepalive, so there the gaps mostly show our own queueing.
+#ifndef EP_IN_INTERVAL_MS
+#define EP_IN_INTERVAL_MS 8
+#endif
+#ifdef POLL_PROBE
+#define TIMING_INTERVAL_US 10000000
+#else
+#define TIMING_INTERVAL_US STATS_INTERVAL_US
+#endif
+#define TIMING_MAX_GAP_US 100000  // longer gaps are idle time (handshake, suspend), not polls
+
 static procon_t s_pc;
 static player_t s_player;
 static link_t s_link;
@@ -47,6 +60,31 @@ static struct {
     uint32_t tx_reports;
     uint32_t mounts;
 } s_stats;
+
+typedef struct {
+    uint32_t n, min, max;
+    uint64_t sum;
+} span_t;
+
+static struct {
+    uint64_t queued_us;  // when the report now waiting in the IN endpoint was queued
+    uint64_t last_done_us;  // when the host last took a report
+    uint64_t window_start_us;
+    span_t gap;  // between consecutive completed transfers (= poll interval in POLL_PROBE builds)
+    span_t wait;  // from queueing a report to the host taking it
+    span_t loop;  // main loop iteration time: the resolution of the two above
+} s_timing;
+
+static void span_add(span_t *s, uint32_t v) {
+    if (s->n == 0 || v < s->min) {
+        s->min = v;
+    }
+    if (v > s->max) {
+        s->max = v;
+    }
+    s->sum += v;
+    s->n++;
+}
 
 static inline uint8_t timer_byte(uint64_t now_us) {
     return (uint8_t)(now_us / 5000);  // ticks every 5 ms, like the Python counter thread
@@ -140,21 +178,72 @@ static void usb_tx_task(uint64_t now_us) {
     const uint8_t *reply = procon_tx_peek(&s_pc);
     if (reply) {
         if (tud_hid_report(0, reply, PROCON_REPORT_SIZE)) {
+            s_timing.queued_us = now_us;
             log_hex("tx", reply, PROCON_REPORT_SIZE);
             procon_tx_pop(&s_pc);
             s_stats.tx_replies++;
         }
         return;
     }
-    if (s_pc.reports_enabled && (s_input_dirty || now_us - s_last_report_us >= REPORT_INTERVAL_US)) {
+#ifdef POLL_PROBE
+    bool due = true;  // keep a report queued so every poll shows up as a completed transfer
+#else
+    bool due = s_input_dirty || now_us - s_last_report_us >= REPORT_INTERVAL_US;
+#endif
+    if (s_pc.reports_enabled && due) {
         uint8_t report[PROCON_REPORT_SIZE];
         procon_build_input_report(&s_pc, timer_byte(now_us), report);
         if (tud_hid_report(0, report, PROCON_REPORT_SIZE)) {
+            s_timing.queued_us = now_us;
             s_last_report_us = now_us;
             s_input_dirty = false;
             s_stats.tx_reports++;
         }
     }
+}
+
+// Runs from tud_task() in the main loop, so timestamps are good to one loop iteration (logged as "loop").
+void tud_hid_report_complete_cb(uint8_t instance, uint8_t const *report, uint16_t len) {
+    (void)instance;
+    (void)report;
+    (void)len;
+    uint64_t now_us = time_us_64();
+    uint64_t wait_us = now_us - s_timing.queued_us;
+    uint64_t gap_us = now_us - s_timing.last_done_us;
+    s_timing.last_done_us = now_us;
+    if (!s_pc.reports_enabled) {
+        return;
+    }
+    if (wait_us < TIMING_MAX_GAP_US) {
+        span_add(&s_timing.wait, (uint32_t)wait_us);
+    }
+    if (gap_us < TIMING_MAX_GAP_US) {
+        span_add(&s_timing.gap, (uint32_t)gap_us);
+    }
+}
+
+static void timing_task(uint64_t now_us) {
+    static uint64_t last_loop_us;
+    if (last_loop_us) {
+        span_add(&s_timing.loop, (uint32_t)(now_us - last_loop_us));
+    }
+    last_loop_us = now_us;
+    if (now_us - s_timing.window_start_us < TIMING_INTERVAL_US) {
+        return;
+    }
+    if (s_timing.gap.n > 0 && s_timing.wait.n > 0) {
+        const span_t *g = &s_timing.gap, *w = &s_timing.wait, *l = &s_timing.loop;
+        log_printf("usb timing: %lu transfers in %lu ms; gap %lu/%lu/%lu us; wait %lu/%lu/%lu us; loop %lu/%lu us "
+                   "(min/avg/max)",
+                   (unsigned long)g->n, (unsigned long)((now_us - s_timing.window_start_us) / 1000),
+                   (unsigned long)g->min, (unsigned long)(g->sum / g->n), (unsigned long)g->max,
+                   (unsigned long)w->min, (unsigned long)(w->sum / w->n), (unsigned long)w->max,
+                   (unsigned long)(l->sum / l->n), (unsigned long)l->max);
+    }
+    memset(&s_timing.gap, 0, sizeof(span_t));
+    memset(&s_timing.wait, 0, sizeof(span_t));
+    memset(&s_timing.loop, 0, sizeof(span_t));
+    s_timing.window_start_us = now_us;
 }
 
 void tud_mount_cb(void) {
@@ -425,8 +514,13 @@ int main(void) {
     link_init(&s_link, &LINK_OPS, NULL, FW_HASH, "ns-controller " FW_VERSION " (" PICO_BOARD ")");
     log_init(log_sink);
     link_send_boot(&s_link, reset_reason);
-    log_printf("ns-controller firmware %s (%s)%s", FW_VERSION, PICO_BOARD,
-               reset_reason == 1 ? " -- rebooted by WATCHDOG" : "");
+#ifdef POLL_PROBE
+    const char *probe = ", POLL_PROBE";
+#else
+    const char *probe = "";
+#endif
+    log_printf("ns-controller firmware %s (%s, IN bInterval %d ms%s)%s", FW_VERSION, PICO_BOARD, EP_IN_INTERVAL_MS,
+               probe, reset_reason == 1 ? " -- rebooted by WATCHDOG" : "");
 
     led_init();
     procon_init(&s_pc);
@@ -445,6 +539,7 @@ int main(void) {
         status_task();
         led_task(now_us);
         stats_task(now_us);
+        timing_task(now_us);
         serial_drain();
         watchdog_update();
     }

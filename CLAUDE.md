@@ -64,7 +64,10 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   9000, FastAPI, poetry).
 - Test on a Switch 1, including sleep/wake and dock vs. direct.
 - Timing precision for GBA RNG macros: align keyframe playback to USB host polls so each edge lands in a predictable
-  poll; compare `bInterval` 1 vs 8 on both consoles.
+  poll; compare `bInterval` 1 vs 8 on both consoles. Measurement tooling exists: the `usb timing` log line and the
+  `NSC_POLL_PROBE` / `NSC_EP_IN_INTERVAL_MS` CMake options (`firmware/README.md`). Known issue to fix: the keepalive
+  often leaves an old report queued, so an input change waits an extra 0–8 ms (the `wait` figure), and that delay
+  drifts over a session.
 - Burn-in: press every button on **System Settings → Controllers → Test Input Devices** and verify via the capture
   card, then a 24 h reset loop.
 - Gamepad passthrough in the nsctl CLI (`nsctl gamepad /dev/input/eventX`) was planned; not built.
