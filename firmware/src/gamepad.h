@@ -14,7 +14,7 @@
 #define GAMEPAD_OUT_MAX 49  // output report 0x01 without its ID: counter, rumble[8], subcommand, args
 #define GAMEPAD_STALE_US 500000  // full-mode reports stop for this long: treat the controller as gone
 #define GAMEPAD_STICK_DEADZONE 0x100  // a stick this far off centre beats the brain's stick
-#define GAMEPAD_FIRST_REPORT_WAIT_US 1000000  // setup waits up to this long for the controller to start talking
+#define GAMEPAD_FIRST_REPORT_WAIT_US 200000  // setup waits up to this long for the controller to start talking
 
 // One stick's calibration as stored in the controller's SPI flash (factory 0x603D, user 0x8010): its centre and
 // how far it travels above and below it on each axis. Read and logged; the raw values are what gets passed on.
@@ -72,9 +72,11 @@ void gamepad_disconnected(gamepad_t *pad);
 gamepad_event_t gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len, uint64_t now_us);
 
 // Next output report to send (report ID 0x01, `out` holds the bytes after the ID); 0 when nothing is due.
-// Setup: device info, factory and user stick calibration, full report mode, player lights. The first subcommand
+// Setup: full report mode, player lights, device info, factory and user stick calibration. The first subcommand
 // waits for the controller's first input report (sent earlier, they went unanswered on hardware), at most
-// GAMEPAD_FIRST_REPORT_WAIT_US. Also expires a controller that has gone quiet in full mode.
+// GAMEPAD_FIRST_REPORT_WAIT_US. Each step is retried 5 times; report mode then keeps being asked for once a second
+// until it is acknowledged or 0x30 reports arrive, the others are given up. Also expires a controller that has gone
+// quiet in full mode.
 size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX]);
 
 // Every setup subcommand has been acknowledged or given up on.

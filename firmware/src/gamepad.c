@@ -4,6 +4,7 @@
 
 #define SETUP_RETRY_US 100000
 #define SETUP_TRIES 5
+#define SETUP_MODE_RETRY_US 1000000  // report mode after SETUP_TRIES unanswered tries: keep asking this often
 
 // Buttons a controller's full report may set that we pass on (drops SL/SR and the charging-grip bit).
 #define KNOWN_BUTTONS                                                                                                  \
@@ -12,7 +13,8 @@
      PROCON_BTN_DOWN | PROCON_BTN_UP | PROCON_BTN_RIGHT | PROCON_BTN_LEFT | PROCON_BTN_L | PROCON_BTN_ZL)
 
 // Sent once per connection, each after the previous one is acknowledged (or retried out). Report mode first, so
-// input works as soon as possible; the rest only feeds the log.
+// input works as soon as possible, and it is never given up on: without full reports the stale release can't work.
+// The rest only feeds the log.
 static const struct {
     uint8_t subcmd;
     uint8_t n;
@@ -204,6 +206,10 @@ gamepad_event_t gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len
         pad->last_report_us = now_us;
         if (buf[0] == 0x30) {
             pad->full_mode = true;
+            if (pad->setup_step == 0) {
+                pad->setup_step = 1;  // full reports are flowing, so report mode took (its ACK went missing)
+                pad->setup_tries = 0;
+            }
         }
     }
     return ev;
@@ -230,11 +236,13 @@ size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX
         now_us < pad->connected_us + GAMEPAD_FIRST_REPORT_WAIT_US) {
         return 0;  // the controller isn't talking yet
     }
-    if (pad->setup_tries > 0 && now_us - pad->setup_sent_us < SETUP_RETRY_US) {
+    bool mode_overdue = pad->setup_step == 0 && pad->setup_tries >= SETUP_TRIES;
+    if (pad->setup_tries > 0 &&
+        now_us - pad->setup_sent_us < (mode_overdue ? SETUP_MODE_RETRY_US : SETUP_RETRY_US)) {
         return 0;
     }
-    if (pad->setup_tries >= SETUP_TRIES) {
-        pad->setup_step++;  // never acknowledged; carry on (0x3F reports still work)
+    if (pad->setup_tries >= SETUP_TRIES && !mode_overdue) {
+        pad->setup_step++;  // never acknowledged: it only fed the log, carry on
         pad->setup_tries = 0;
         if (pad->setup_step >= SETUP_COUNT) {
             return 0;
@@ -246,7 +254,9 @@ size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX
     memcpy(out + 1, RUMBLE_NEUTRAL, sizeof(RUMBLE_NEUTRAL));
     out[9] = SETUP[pad->setup_step].subcmd;
     memcpy(out + 10, SETUP[pad->setup_step].args, SETUP[pad->setup_step].n);
-    pad->setup_tries++;
+    if (pad->setup_tries < UINT8_MAX) {
+        pad->setup_tries++;
+    }
     pad->setup_sent_us = now_us;
     return 10u + SETUP[pad->setup_step].n;
 }

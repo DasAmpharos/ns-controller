@@ -209,13 +209,28 @@ static void test_setup_gives_up(void) {
     EXPECT(gamepad_poll(&pad, t + GAMEPAD_FIRST_REPORT_WAIT_US - 1, out) == 0, "still waiting for a report");
     EXPECT(gamepad_poll(&pad, t + GAMEPAD_FIRST_REPORT_WAIT_US, out) == 11, "silent controller: sent anyway");
 
+    uint64_t t0 = t + GAMEPAD_FIRST_REPORT_WAIT_US;
     int sent = 1;
-    for (uint64_t now = t + GAMEPAD_FIRST_REPORT_WAIT_US; now < t + 10000000; now += 10000) {
+    for (uint64_t now = t0; now < t0 + 10000000; now += 10000) {
         sent += gamepad_poll(&pad, now, out) ? 1 : 0;
     }
-    EXPECT(sent == 25, "never acknowledged: 5 tries per step, 5 steps, then give up (%d)", sent);
-    EXPECT(gamepad_setup_done(&pad), "setup done (given up)");
+    EXPECT(sent == 14, "report mode is never given up: 5 tries, then once a second (%d)", sent);
+    EXPECT(out[9] == 0x03 && !gamepad_setup_done(&pad), "still asking for report mode");
     EXPECT(pad.counter < 16, "counter wraps at 16");
+
+    uint8_t full[64] = {0x30};
+    procon_input_t neutral = NEUTRAL;
+    procon_pack_input(&neutral, full + 2);
+    gamepad_on_report(&pad, full, sizeof(full), t0 + 10000000);
+    size_t n = gamepad_poll(&pad, t0 + 10000000, out);
+    EXPECT(n == 11 && out[9] == 0x30, "0x30 reports mean report mode took (ACK lost): on to player lights");
+
+    sent = 1;
+    for (uint64_t now = t0 + 10000000; now < t0 + 20000000; now += 10000) {
+        sent += gamepad_poll(&pad, now, out) ? 1 : 0;
+    }
+    EXPECT(sent == 20, "the other steps: 5 tries each, then given up (%d)", sent);
+    EXPECT(gamepad_setup_done(&pad), "setup done (given up)");
 }
 
 static void test_input_lifecycle(void) {

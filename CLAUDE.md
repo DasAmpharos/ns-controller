@@ -71,7 +71,9 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   core 1; #5/#7's protocol (`BT_PAIR`/`BT_FORGET`, status bits 6/7), nsctl commands, `gamepad.c` merge, stale fix,
   BTstack poll mode, per-press and 10 s timing logs, and merging during macros (the RNG page runs ~10 min macros).
   Dropped: #8's `NS_BT_HOST`/`NS_BT_PASSTHROUGH` build flags (Bluetooth is always built for W boards) and its status
-  bit 6 meaning. New: core 0 releases the controller's input if core 1's heartbeat stops for 500 ms. The combined
+  bit 6 meaning. New: core 0 releases the controller's input if core 1's heartbeat stops for 500 ms of core 0
+  running time (flash-write pauses don't count), and report mode is asked for once a second until it takes (the
+  stale release needs full reports; the other setup steps are still given up after 5 tries). The combined
   build is unit-tested and builds for all four boards; not yet flashed. The Pico's frequent `power-on` boots are the
   Switch 2 power-cycling the dock's USB port during sleep, not crashes.
 

@@ -17,6 +17,7 @@
 #define CORE1_STACK_BYTES 8192  // BTstack callbacks + vsnprintf for the logs: more than the 4 KB default
 #define LOCKOUT_US 500  // how long core 0 waits for core 1 to park before giving up
 #define PAIR_REQ_SET 0x100u  // s_pair_req: a request is pending (low byte: seconds, 0 = close the window)
+#define PASS_MAX_US 10000  // a core 0 loop pass longer than this means core 0 was paused (a flash write)
 
 static const procon_input_t NEUTRAL = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
                                        PROCON_STICK_CENTER};
@@ -36,7 +37,8 @@ static uint32_t s_core1_stack[CORE1_STACK_BYTES / 4];
 static bool s_started;
 static bt_shared_t s_snap = {.input = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
                                        PROCON_STICK_CENTER}};  // core 1's state as of this loop pass
-static uint64_t s_hb_change_us;  // when core 1's heartbeat last moved
+static uint64_t s_last_task_us;
+static uint32_t s_hb_quiet_us;  // core 0 running time since core 1's heartbeat last moved
 static bool s_hb_started, s_hb_stalled;
 
 // ---- core 1 ----------------------------------------------------------------------------------------------
@@ -488,17 +490,24 @@ void bt_host_task(uint64_t now_us) {
     if (!s_started) {
         return;
     }
+    // Count only time this core was running: a flash write on core 1 (pairing, forget) pauses both cores, and that
+    // gap mustn't look like core 1 hanging. Normal passes take 1-2 ms.
+    uint64_t pass_us = s_last_task_us ? now_us - s_last_task_us : 0;
+    s_last_task_us = now_us;
     uint32_t last_hb = s_snap.heartbeat;
     bt_shared_read(&s_shared, &s_snap);
     if (s_snap.heartbeat != last_hb) {
-        s_hb_change_us = now_us;
+        s_hb_quiet_us = 0;
         s_hb_started = true;
         if (s_hb_stalled) {
             s_hb_stalled = false;
             log_printf("bt: core 1 running again");
         }
-    } else if (s_hb_started && now_us > s_hb_change_us + GAMEPAD_STALE_US) {
-        if (!s_hb_stalled) {
+    } else if (s_hb_started) {
+        if (pass_us <= PASS_MAX_US) {
+            s_hb_quiet_us += (uint32_t)pass_us;
+        }
+        if (s_hb_quiet_us > GAMEPAD_STALE_US && !s_hb_stalled) {
             s_hb_stalled = true;
             log_printf("bt: core 1 stopped for over %u ms; controller input released (USB side keeps running)",
                        GAMEPAD_STALE_US / 1000);
