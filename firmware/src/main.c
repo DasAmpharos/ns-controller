@@ -3,8 +3,9 @@
 // - USB: Pro Controller descriptors + handshake (procon.c), input report every 8 ms or on any state change.
 // - UART0 (GP0 TX, GP1 RX, 1 Mbaud): framed protocol (link.c) -- SET_STATE, MACRO_LOAD/RUN/ABORT, STATUS, logs.
 // - Keyframe player (player.c) plays brain macros and the built-in BOOTSEL test sequences on the microsecond clock.
-// - Bluetooth (bt_host.c, Pico W / Pico 2 W): a paired controller in Switch mode adds its input to the brain's,
-//   macros included. Hold BOOTSEL 3 s (or `nsctl pair`) to pair one.
+// - Bluetooth (bt_host.c, Pico W / Pico 2 W): core 1 runs the radio and BTstack; a paired controller in Switch mode
+//   adds its input to the brain's, macros included. Hold BOOTSEL 3 s (or `nsctl pair`) to pair one. This core
+//   never touches the wireless chip: it reads core 1's latest state each pass and asks it to drive the LED.
 // - Safety: if the brain goes quiet for 2 s and nothing is playing, everything is released. Watchdog 1 s.
 #include <string.h>
 
@@ -21,10 +22,6 @@
 #include "sequences.h"
 #include "serial.h"
 #include "tusb.h"
-
-#if defined(CYW43_WL_GPIO_LED_PIN)
-#include "pico/cyw43_arch.h"
-#endif
 
 #define REPORT_INTERVAL_US 8000  // 0x30 keepalive, same as the Python/Go ports
 #define BUTTON_POLL_US 20000  // BOOTSEL poll period (each poll briefly pauses flash access)
@@ -54,7 +51,6 @@ static struct {
     uint32_t tx_reports;
     uint32_t mounts;
     uint32_t loop_max_us;  // longest main loop pass since the last timing line
-    uint32_t led_max_us;  // longest LED update (on the Pico W, a command to the wireless chip)
 } s_stats;
 
 static inline uint8_t timer_byte(uint64_t now_us) {
@@ -107,8 +103,8 @@ static bool s_led_ok;
 static bool s_led_on;
 
 static void led_init(void) {
-#if defined(CYW43_WL_GPIO_LED_PIN)
-    s_led_ok = cyw43_arch_init() == 0;  // Pico W: the LED hangs off the wireless chip
+#if NSC_BLUETOOTH
+    s_led_ok = true;  // Pico W: the LED hangs off the wireless chip, which core 1 owns; led_set() asks it
 #elif defined(PICO_DEFAULT_LED_PIN)
     gpio_init(PICO_DEFAULT_LED_PIN);
     gpio_set_dir(PICO_DEFAULT_LED_PIN, GPIO_OUT);
@@ -121,13 +117,8 @@ static void led_set(bool on) {
         return;
     }
     s_led_on = on;
-#if defined(CYW43_WL_GPIO_LED_PIN)
-    uint64_t start_us = time_us_64();
-    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
-    uint32_t us = (uint32_t)(time_us_64() - start_us);
-    if (us > s_stats.led_max_us) {
-        s_stats.led_max_us = us;
-    }
+#if NSC_BLUETOOTH
+    bt_host_set_led(on);
 #elif defined(PICO_DEFAULT_LED_PIN)
     gpio_put(PICO_DEFAULT_LED_PIN, on);
 #endif
@@ -136,8 +127,8 @@ static void led_set(bool on) {
 // Blink codes:
 //   fast blink (5 Hz)        not configured by a host
 //   slow blink (1 Hz)        configured, waiting for the Switch to start input reports
-//   solid, off during press  input reports flowing (blinks off whenever a button is held; stays solid while a
-//                            Bluetooth controller is connected, since on the Pico W each blink stalls the loop)
+//   solid, off during press  input reports flowing (blinks off whenever a button is held, by the brain or the
+//                            Bluetooth controller)
 //   short flash every 2 s    USB suspended (console asleep)
 //   double flash every 1 s   Bluetooth pairing window open
 static void led_task(uint64_t now_us) {
@@ -152,7 +143,7 @@ static void led_task(uint64_t now_us) {
     } else if (!s_pc.reports_enabled) {
         on = (ms / 500) % 2;
     } else {
-        on = bt_host_connected() || s_pc.input.buttons == 0;
+        on = s_pc.input.buttons == 0;
     }
     led_set(on);
 }
@@ -408,6 +399,18 @@ static void on_presses(int count) {
     play(seq, -1);
 }
 
+// BOOTSEL shares the flash chip-select line, so bootsel_pressed() stops all flash access. Core 1 runs from flash
+// too, so it is parked for the read. If it can't be (not started yet, or busy writing flash), this poll is skipped
+// and the previous reading stands, so no phantom press or release appears.
+static bool bootsel_read(bool previous) {
+    if (!bt_host_pause()) {
+        return previous;
+    }
+    bool pressed = bootsel_pressed();
+    bt_host_resume();
+    return pressed;
+}
+
 static void button_task(uint64_t now_us) {
     static uint64_t next_poll_us, last_edge_us;
     static bool was_pressed;
@@ -417,7 +420,7 @@ static void button_task(uint64_t now_us) {
         return;
     }
     next_poll_us = now_us + BUTTON_POLL_US;
-    bool pressed = bootsel_pressed();
+    bool pressed = bootsel_read(was_pressed);
     if (pressed != was_pressed) {
         was_pressed = pressed;
         last_edge_us = now_us;
@@ -451,10 +454,10 @@ static void stats_task(uint64_t now_us) {
     }
     next_us += STATS_INTERVAL_US;
     log_printf("stats: flags=0x%02x lights=0x%02x rx=%lu rumble=%lu replies=%lu inputs=%lu link_bad=%lu "
-               "rx_overflow=%lu",
+               "rx_overflow=%lu log_drop=%lu",
                status_flags(), s_pc.player_lights, (unsigned long)s_stats.rx, (unsigned long)s_stats.rx_rumble,
                (unsigned long)s_stats.tx_replies, (unsigned long)s_stats.tx_reports, (unsigned long)s_link.bad_frames,
-               (unsigned long)serial_rx_overflows());
+               (unsigned long)serial_rx_overflows(), (unsigned long)log_dropped());
 }
 
 static void timing_task(uint64_t now_us) {  // now_us: when this loop pass started
@@ -468,11 +471,9 @@ static void timing_task(uint64_t now_us) {  // now_us: when this loop pass start
     }
     next_us = now_us + TIMING_INTERVAL_US;
     if (bt_host_connected()) {
-        log_printf("timing: loop max %lu us, led max %lu us", (unsigned long)s_stats.loop_max_us,
-                   (unsigned long)s_stats.led_max_us);
+        log_printf("timing: loop max %lu us", (unsigned long)s_stats.loop_max_us);
     }
     s_stats.loop_max_us = 0;
-    s_stats.led_max_us = 0;
 }
 
 int main(void) {
@@ -492,7 +493,7 @@ int main(void) {
     led_init();
     procon_init(&s_pc);
     s_brain = s_pc.input;
-    if (s_led_ok && !bt_host_init()) {
+    if (!bt_host_init()) {
         log_printf("bt: not available on this board");
     }
     tud_init(0);

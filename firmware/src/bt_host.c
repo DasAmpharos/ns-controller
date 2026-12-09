@@ -4,14 +4,42 @@
 
 #include <string.h>
 
+#include "bt_shared.h"
 #include "btstack.h"
 #include "gamepad.h"
 #include "log.h"
 #include "pico/cyw43_arch.h"
+#include "pico/multicore.h"
 #include "pico/time.h"
 
 #define INQUIRY_UNITS 4  // one inquiry round: 4 x 1.28 s
 #define WINDOW_US 10000000  // report timing is logged this often while a controller is connected
+#define CORE1_STACK_BYTES 8192  // BTstack callbacks + vsnprintf for the logs: more than the 4 KB default
+#define LOCKOUT_US 500  // how long core 0 waits for core 1 to park before giving up
+#define PAIR_REQ_SET 0x100u  // s_pair_req: a request is pending (low byte: seconds, 0 = close the window)
+
+static const procon_input_t NEUTRAL = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
+                                       PROCON_STICK_CENTER};
+
+// ---- shared between the cores ----------------------------------------------------------------------------
+
+// Core 1 writes, core 0 reads (seqlock). Neutral until core 1's first publish: zeroed sticks would be full deflection.
+static bt_shared_t s_shared = {.input = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
+                                         PROCON_STICK_CENTER}};
+static uint32_t s_pair_req;  // core 0 sets, core 1 takes (atomic exchange)
+static bool s_forget_req;  // ditto
+static bool s_led_wish;  // core 0 sets, core 1 applies
+
+// ---- core 0 ----------------------------------------------------------------------------------------------
+
+static uint32_t s_core1_stack[CORE1_STACK_BYTES / 4];
+static bool s_started;
+static bt_shared_t s_snap = {.input = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
+                                       PROCON_STICK_CENTER}};  // core 1's state as of this loop pass
+static uint64_t s_hb_change_us;  // when core 1's heartbeat last moved
+static bool s_hb_started, s_hb_stalled;
+
+// ---- core 1 ----------------------------------------------------------------------------------------------
 
 typedef enum {
     BT_OFF,  // HCI not up yet
@@ -30,9 +58,12 @@ static bd_addr_t s_found_addr;
 static bd_addr_t s_addr;  // connected controller
 static uint16_t s_cid;
 static gamepad_t s_pad;
+static bool s_setup_logged;
+static uint64_t s_incoming_us;  // the controller paged us: the closest thing to "it was switched on"
 static uint64_t s_window_start_us;
 static uint32_t s_poll_max_us;  // longest cyw43_arch_poll() (all Bluetooth work) in the current window
 static uint8_t s_out[GAMEPAD_OUT_MAX];  // hid_host_send_report() keeps the pointer until the report is sent
+static uint32_t s_heartbeat;
 
 static uint8_t s_hid_descriptor[300];
 static btstack_packet_callback_registration_t s_hci_reg;
@@ -101,18 +132,27 @@ static void on_connection_opened(const uint8_t *packet) {
         log_printf("bt: connection to %s failed (0x%02x)", bd_addr_to_str(addr), status);
         s_cid = 0;
         s_state = BT_IDLE;
+        s_incoming_us = 0;
         if (s_pair_until_us) {
             start_inquiry();  // keep looking while the window is open
         }
         return;
     }
+    uint64_t now_us = time_us_64();
     s_cid = hid_subevent_connection_opened_get_hid_cid(packet);
     bd_addr_copy(s_addr, addr);
     s_state = BT_CONNECTED;
-    s_window_start_us = time_us_64();
+    s_window_start_us = now_us;
     s_poll_max_us = 0;
-    gamepad_connected(&s_pad, s_window_start_us);
-    log_printf("bt: controller %s connected", bd_addr_to_str(addr));
+    s_setup_logged = false;
+    gamepad_connected(&s_pad, now_us);
+    if (s_incoming_us) {
+        log_printf("bt: controller %s connected (%lu ms after it paged us)", bd_addr_to_str(addr),
+                   (unsigned long)((now_us - s_incoming_us) / 1000));
+    } else {
+        log_printf("bt: controller %s connected", bd_addr_to_str(addr));
+        s_incoming_us = now_us;  // we connected to it: time the setup from here
+    }
     end_pairing("connected");
 }
 
@@ -129,6 +169,37 @@ static void log_input_change(const procon_input_t *before) {
                now.rx, now.ry);
 }
 
+static void log_cal(const char *source, const char *stick, const gamepad_stick_cal_t *c) {
+    log_printf("bt: %s %s stick calibration: centre (%03x,%03x) above +(%03x,%03x) below -(%03x,%03x)", source, stick,
+               c->x_center, c->y_center, c->x_above, c->y_above, c->x_below, c->y_below);
+}
+
+static void log_setup_event(gamepad_event_t ev) {
+    switch (ev) {
+    case GAMEPAD_EV_DEVICE_INFO:
+        log_printf("bt: device info: firmware %u.%02u, type %u%s", s_pad.fw_major, s_pad.fw_minor, s_pad.type,
+                   s_pad.type == 3 ? " (Pro Controller)" : "");
+        break;
+    case GAMEPAD_EV_FACTORY_CAL:
+        log_cal("factory", "left", &s_pad.cal[0]);
+        log_cal("factory", "right", &s_pad.cal[1]);
+        break;
+    case GAMEPAD_EV_USER_CAL:
+        if (s_pad.user_cal & 1) {
+            log_cal("user", "left", &s_pad.cal[0]);
+        }
+        if (s_pad.user_cal & 2) {
+            log_cal("user", "right", &s_pad.cal[1]);
+        }
+        if (!s_pad.user_cal) {
+            log_printf("bt: no user stick calibration stored");
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 static void on_report(const uint8_t *packet) {
     const uint8_t *report = hid_subevent_report_get_report(packet);
     uint16_t len = hid_subevent_report_get_report_len(packet);
@@ -137,7 +208,7 @@ static void on_report(const uint8_t *packet) {
         len--;
     }
     procon_input_t before = gamepad_input(&s_pad);
-    gamepad_on_report(&s_pad, report, len, time_us_64());
+    log_setup_event(gamepad_on_report(&s_pad, report, len, time_us_64()));
     log_input_change(&before);
 }
 
@@ -155,6 +226,7 @@ static void on_hid_event(const uint8_t *packet) {
                 gap_inquiry_stop();
             }
             s_state = BT_CONNECTING;
+            s_incoming_us = time_us_64();
             hid_host_accept_connection(cid, HID_PROTOCOL_MODE_REPORT);
         } else {
             log_printf("bt: %s isn't paired; declined (open a pairing window to pair it)", bd_addr_to_str(addr));
@@ -176,6 +248,7 @@ static void on_hid_event(const uint8_t *packet) {
             gamepad_disconnected(&s_pad);
             s_cid = 0;
             s_state = BT_IDLE;
+            s_incoming_us = 0;
             if (s_pair_until_us) {
                 start_inquiry();
             }
@@ -207,6 +280,17 @@ static void on_inquiry_complete(void) {
     }
 }
 
+// A gamepad by its Class of Device, or by name: a real Pro Controller is found either way.
+static bool inquiry_is_gamepad(const uint8_t *packet) {
+    if (gamepad_cod_matches(gap_event_inquiry_result_get_class_of_device(packet))) {
+        return true;
+    }
+    static const char NAME[] = "Pro Controller";
+    return gap_event_inquiry_result_get_name_available(packet) &&
+           gap_event_inquiry_result_get_name_len(packet) >= sizeof(NAME) - 1 &&
+           memcmp(gap_event_inquiry_result_get_name(packet), NAME, sizeof(NAME) - 1) == 0;
+}
+
 static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packet, uint16_t size) {
     (void)channel;
     (void)size;
@@ -230,17 +314,16 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
             s_pair_request_s = 0;
         }
         break;
-    case GAP_EVENT_INQUIRY_RESULT: {
-        uint32_t cod = gap_event_inquiry_result_get_class_of_device(packet);
+    case GAP_EVENT_INQUIRY_RESULT:
         gap_event_inquiry_result_get_bd_addr(packet, addr);
-        if (!s_found && gamepad_cod_matches(cod)) {
+        if (!s_found && inquiry_is_gamepad(packet)) {
             s_found = true;
             bd_addr_copy(s_found_addr, addr);
-            log_printf("bt: found a controller: %s (class 0x%06lx)", bd_addr_to_str(addr), (unsigned long)cod);
+            log_printf("bt: found a controller: %s (class 0x%06lx)", bd_addr_to_str(addr),
+                       (unsigned long)gap_event_inquiry_result_get_class_of_device(packet));
             gap_inquiry_stop();  // GAP_EVENT_INQUIRY_COMPLETE follows
         }
         break;
-    }
     case GAP_EVENT_INQUIRY_COMPLETE:
         on_inquiry_complete();
         break;
@@ -270,7 +353,7 @@ static void packet_handler(uint8_t packet_type, uint16_t channel, uint8_t *packe
     }
 }
 
-bool bt_host_init(void) {
+static void bt_setup(void) {
     l2cap_init();
     hid_host_init(s_hid_descriptor, sizeof(s_hid_descriptor));
     hid_host_register_packet_handler(packet_handler);
@@ -284,7 +367,32 @@ bool bt_host_init(void) {
     gap_discoverable_control(0);  // controllers find their host by address; nobody needs to discover us
     gap_connectable_control(1);  // ...but paired controllers must be able to page us
     gamepad_disconnected(&s_pad);
-    return hci_power_control(HCI_POWER_ON) == 0;
+    if (hci_power_control(HCI_POWER_ON) != 0) {
+        log_printf("bt: radio didn't power on");
+    }
+}
+
+static void take_requests(void) {
+    uint32_t pair = __atomic_exchange_n(&s_pair_req, 0, __ATOMIC_ACQ_REL);
+    if (pair & PAIR_REQ_SET) {
+        uint8_t seconds = (uint8_t)pair;
+        if (seconds == 0) {
+            s_pair_request_s = 0;
+            end_pairing("stopped");
+        } else if (s_state == BT_OFF) {
+            s_pair_request_s = seconds;
+        } else {
+            open_pairing(seconds);
+        }
+    }
+    if (__atomic_exchange_n(&s_forget_req, false, __ATOMIC_ACQ_REL)) {
+        end_pairing("forgetting controllers");
+        if (s_cid) {
+            hid_host_disconnect(s_cid);
+        }
+        gap_delete_all_link_keys();
+        log_printf("bt: forgot all paired controllers");
+    }
 }
 
 static void log_window(uint64_t now_us) {
@@ -298,69 +406,150 @@ static void log_window(uint64_t now_us) {
     s_poll_max_us = 0;
 }
 
+static void controller_task(uint64_t now_us) {
+    procon_input_t before = gamepad_input(&s_pad);
+    size_t n = gamepad_poll(&s_pad, now_us, s_out);
+    if (memcmp(&before, &s_pad.input, sizeof(before)) != 0) {
+        log_printf("bt: no report for %u ms; controller input released", GAMEPAD_STALE_US / 1000);
+    }
+    if (!s_setup_logged && gamepad_setup_done(&s_pad)) {
+        s_setup_logged = true;
+        log_printf("bt: controller ready (%lu ms after it paged us)",
+                   (unsigned long)((now_us - s_incoming_us) / 1000));
+    }
+    if (now_us - s_window_start_us >= WINDOW_US) {
+        log_window(now_us);
+    }
+    if (n && hid_host_send_report(s_cid, 0x01, s_out, (uint16_t)n) != ERROR_CODE_SUCCESS) {
+        gamepad_send_failed(&s_pad);
+    }
+}
+
+static void publish(void) {
+    bt_shared_t st = {0};
+    st.input = gamepad_input(&s_pad);
+    st.connected = s_state == BT_CONNECTED;
+    st.pairing = s_pair_until_us != 0 || s_pair_request_s != 0;
+    st.heartbeat = ++s_heartbeat;
+    bt_shared_write(&s_shared, &st);
+}
+
+static void core1_main(void) {
+    multicore_lockout_victim_init();  // core 0 may park us while it reads BOOTSEL
+    bool ok = cyw43_arch_init() == 0;
+    if (ok) {
+        bt_setup();
+    } else {
+        log_printf("bt: the wireless chip didn't start; no Bluetooth or LED");
+    }
+    bool led = false;
+    while (true) {
+        if (ok) {
+            uint64_t start_us = time_us_64();
+            cyw43_arch_poll();  // runs BTstack (poll mode): every callback above happens in here
+            uint64_t now_us = time_us_64();
+            uint32_t poll_us = (uint32_t)(now_us - start_us);
+            if (poll_us > s_poll_max_us) {
+                s_poll_max_us = poll_us;
+            }
+            take_requests();
+            if (s_pair_until_us && now_us > s_pair_until_us) {
+                end_pairing("timed out; nothing found");
+            }
+            if (s_state == BT_CONNECTED) {
+                controller_task(now_us);
+            }
+            bool want = __atomic_load_n(&s_led_wish, __ATOMIC_RELAXED);
+            if (want != led) {
+                led = want;
+                cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, led);
+            }
+        }
+        publish();
+        if (ok) {
+            cyw43_arch_wait_for_work_until(make_timeout_time_ms(1));  // wakes early when the radio has work
+        } else {
+            sleep_ms(1);
+        }
+    }
+}
+
+// ---- core 0 API ------------------------------------------------------------------------------------------
+
+bool bt_host_init(void) {
+    multicore_lockout_victim_init();  // link-key writes on core 1 (flash_safe_execute) park this core
+    multicore_launch_core1_with_stack(core1_main, s_core1_stack, sizeof(s_core1_stack));
+    s_started = true;
+    return true;
+}
+
 void bt_host_task(uint64_t now_us) {
-    uint64_t start_us = time_us_64();
-    cyw43_arch_poll();  // runs BTstack (poll mode): every callback above happens in here
-    now_us = time_us_64();  // the reports just handled are stamped later than the caller's now_us
-    uint32_t poll_us = (uint32_t)(now_us - start_us);
-    if (poll_us > s_poll_max_us) {
-        s_poll_max_us = poll_us;
+    log_poll();
+    if (!s_started) {
+        return;
     }
-    if (s_pair_until_us && now_us > s_pair_until_us) {
-        end_pairing("timed out; nothing found");
+    uint32_t last_hb = s_snap.heartbeat;
+    bt_shared_read(&s_shared, &s_snap);
+    if (s_snap.heartbeat != last_hb) {
+        s_hb_change_us = now_us;
+        s_hb_started = true;
+        if (s_hb_stalled) {
+            s_hb_stalled = false;
+            log_printf("bt: core 1 running again");
+        }
+    } else if (s_hb_started && now_us > s_hb_change_us + GAMEPAD_STALE_US) {
+        if (!s_hb_stalled) {
+            s_hb_stalled = true;
+            log_printf("bt: core 1 stopped for over %u ms; controller input released (USB side keeps running)",
+                       GAMEPAD_STALE_US / 1000);
+        }
     }
-    if (s_state == BT_CONNECTED) {
-        procon_input_t before = gamepad_input(&s_pad);
-        size_t n = gamepad_poll(&s_pad, now_us, s_out);
-        if (memcmp(&before, &s_pad.input, sizeof(before)) != 0) {
-            log_printf("bt: no report for %u ms; controller input released", GAMEPAD_STALE_US / 1000);
-        }
-        if (now_us - s_window_start_us >= WINDOW_US) {
-            log_window(now_us);
-        }
-        if (n && hid_host_send_report(s_cid, 0x01, s_out, (uint16_t)n) != ERROR_CODE_SUCCESS) {
-            gamepad_send_failed(&s_pad);
-        }
+    if (s_hb_stalled) {
+        s_snap.input = NEUTRAL;  // a held button can't stick because core 1 hung
     }
 }
 
 bool bt_host_pair(uint8_t seconds) {
-    if (seconds == 0) {
-        s_pair_request_s = 0;
-        end_pairing("stopped");
-        return true;
-    }
-    if (s_state == BT_OFF) {
-        s_pair_request_s = seconds;
-    } else {
-        open_pairing(seconds);
-    }
+    __atomic_store_n(&s_pair_req, PAIR_REQ_SET | seconds, __ATOMIC_RELEASE);
     return true;
 }
 
 bool bt_host_forget(void) {
-    end_pairing("forgetting controllers");
-    if (s_cid) {
-        hid_host_disconnect(s_cid);
-    }
-    gap_delete_all_link_keys();
-    log_printf("bt: forgot all paired controllers");
+    __atomic_store_n(&s_forget_req, true, __ATOMIC_RELEASE);
     return true;
 }
 
 bool bt_host_connected(void) {
-    return s_state == BT_CONNECTED;
+    return s_snap.connected;
 }
 
 bool bt_host_pairing(void) {
-    return s_pair_until_us != 0 || s_pair_request_s != 0;
+    uint32_t req = __atomic_load_n(&s_pair_req, __ATOMIC_ACQUIRE);
+    if (req & PAIR_REQ_SET) {
+        return (uint8_t)req != 0;  // not taken by core 1 yet
+    }
+    return s_snap.pairing;
 }
 
 procon_input_t bt_host_input(void) {
-    return gamepad_input(&s_pad);
+    return s_snap.input;
+}
+
+void bt_host_set_led(bool on) {
+    __atomic_store_n(&s_led_wish, on, __ATOMIC_RELAXED);
+}
+
+bool bt_host_pause(void) {
+    return multicore_lockout_victim_is_initialized(1) && multicore_lockout_start_timeout_us(LOCKOUT_US);
+}
+
+void bt_host_resume(void) {
+    multicore_lockout_end_timeout_us(LOCKOUT_US);
 }
 
 #else  // no radio on this board
+
+#include "log.h"
 
 static const procon_input_t NEUTRAL = {0, PROCON_STICK_CENTER, PROCON_STICK_CENTER, PROCON_STICK_CENTER,
                                        PROCON_STICK_CENTER};
@@ -370,6 +559,7 @@ bool bt_host_init(void) {
 }
 void bt_host_task(uint64_t now_us) {
     (void)now_us;
+    log_poll();
 }
 bool bt_host_pair(uint8_t seconds) {
     (void)seconds;
@@ -386,6 +576,14 @@ bool bt_host_pairing(void) {
 }
 procon_input_t bt_host_input(void) {
     return NEUTRAL;
+}
+void bt_host_set_led(bool on) {
+    (void)on;
+}
+bool bt_host_pause(void) {
+    return true;
+}
+void bt_host_resume(void) {
 }
 
 #endif

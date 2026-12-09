@@ -102,11 +102,12 @@ ACK status: `0 OK, 1 BUSY, 2 BAD_ARG, 3 UNKNOWN_TYPE, 4 VERSION_MISMATCH, 5 MACR
 4. **Watchdog:** hardware watchdog 1,000 ms, fed from the main loop. After a watchdog reset, `BOOT` says so.
 5. **Report timing:** an input report on every state change (next available IN transfer) and at least every 8 ms.
 6. **Bluetooth controller** (Pico W / Pico 2 W builds): a paired controller in Switch mode adds its input to the
-   brain's state, also while a macro runs (buttons ORed; a stick deflected past 0x100 from centre replaces the
-   brain's stick; a macro's own presses are unchanged). It is released when it disconnects, or after 500 ms
-   without a report once it streams full reports. The safety release (rule 1) applies to the brain's state only.
-   `BT_PAIR` opens a pairing window: the Pico searches for a device whose Class of Device is gamepad/joystick and
-   connects to the first one; the link key is kept in flash. Paired controllers reconnect on their own; others are
+   brain's state, also while a macro runs (buttons ORed, so a macro's presses still land; a stick deflected past
+   0x100 from centre replaces the brain's stick, a macro's included). It is released when it disconnects, after
+   500 ms without a report once it streams full reports, or if the Pico's Bluetooth core stops for 500 ms. The
+   safety release (rule 1) applies to the brain's state only. `BT_PAIR` opens a pairing window: the Pico searches
+   for a device whose Class of Device is gamepad/joystick (or named "Pro Controller") and connects to the first
+   one; the link key is kept in flash. Paired controllers reconnect on their own; others are
    declined. A window also opens for 60 s at boot while nothing is paired, and on a 3 s BOOTSEL hold. Only one
    controller at a time: `BT_PAIR` while one is connected is logged and ignored.
 
