@@ -4,6 +4,7 @@
 
 #define SETUP_RETRY_US 100000
 #define SETUP_TRIES 5
+#define SETUP_MODE_RETRY_US 1000000  // report mode after SETUP_TRIES unanswered tries: keep asking this often
 
 // Buttons a controller's full report may set that we pass on (drops SL/SR and the charging-grip bit).
 #define KNOWN_BUTTONS                                                                                                  \
@@ -11,13 +12,20 @@
      PROCON_BTN_PLUS | PROCON_BTN_RSTICK | PROCON_BTN_LSTICK | PROCON_BTN_HOME | PROCON_BTN_CAPTURE |                  \
      PROCON_BTN_DOWN | PROCON_BTN_UP | PROCON_BTN_RIGHT | PROCON_BTN_LEFT | PROCON_BTN_L | PROCON_BTN_ZL)
 
-// Sent once per connection, each after the previous one is acknowledged (or retried out).
+// Sent once per connection, each after the previous one is acknowledged (or retried out). Report mode first, so
+// input works as soon as possible, and it is never given up on: without full reports the stale release can't work.
+// The rest only feeds the log.
 static const struct {
     uint8_t subcmd;
-    uint8_t arg;
+    uint8_t n;
+    uint8_t args[5];
+    gamepad_event_t event;
 } SETUP[] = {
-    {0x03, 0x30},  // input report mode: full 0x30 reports, streamed
-    {0x30, 0x01},  // player lights: player 1 (the controller stops blinking its search pattern)
+    {0x03, 1, {0x30}, GAMEPAD_EV_SETUP_ACK},  // input report mode: full 0x30 reports, streamed
+    {0x30, 1, {0x01}, GAMEPAD_EV_SETUP_ACK},  // player lights: player 1 (the controller stops blinking)
+    {0x02, 0, {0}, GAMEPAD_EV_DEVICE_INFO},  // device info: firmware version, type
+    {0x10, 5, {0x3D, 0x60, 0x00, 0x00, 18}, GAMEPAD_EV_FACTORY_CAL},  // SPI read 0x603D: factory stick calibration
+    {0x10, 5, {0x10, 0x80, 0x00, 0x00, 22}, GAMEPAD_EV_USER_CAL},  // SPI read 0x8010: user stick calibration
 };
 #define SETUP_COUNT (sizeof(SETUP) / sizeof(SETUP[0]))
 
@@ -96,11 +104,75 @@ bool gamepad_parse_report(const uint8_t *buf, size_t len, procon_input_t *out) {
     return false;
 }
 
+void gamepad_parse_stick_cal(const uint8_t cal[9], bool left, gamepad_stick_cal_t *out) {
+    uint16_t ax, ay, bx, by, cx, cy;
+    unpack_stick(cal, &ax, &ay);
+    unpack_stick(cal + 3, &bx, &by);
+    unpack_stick(cal + 6, &cx, &cy);
+    if (left) {  // max above, centre, min below
+        *out = (gamepad_stick_cal_t){bx, by, ax, ay, cx, cy};
+    } else {  // centre, min below, max above
+        *out = (gamepad_stick_cal_t){ax, ay, cx, cy, bx, by};
+    }
+}
+
 void gamepad_connected(gamepad_t *pad, uint64_t now_us) {
     memset(pad, 0, sizeof(*pad));
     pad->connected = true;
     pad->input = NEUTRAL;
     pad->last_report_us = now_us;
+    pad->connected_us = now_us;
+}
+
+// A 0x21 report that acknowledges the setup subcommand in flight: take what it carries, move to the next step.
+static gamepad_event_t on_setup_reply(gamepad_t *pad, const uint8_t *buf, size_t len) {
+    if (buf[0] != 0x21 || len < 15 || pad->setup_step >= SETUP_COUNT || pad->setup_tries == 0 ||
+        buf[14] != SETUP[pad->setup_step].subcmd || !(buf[13] & 0x80)) {
+        return GAMEPAD_EV_NONE;
+    }
+    const uint8_t *d = buf + 15;  // the reply's data
+    size_t n = len - 15;
+    gamepad_event_t ev = SETUP[pad->setup_step].event;
+    switch (ev) {
+    case GAMEPAD_EV_DEVICE_INFO:
+        if (n >= 3) {
+            pad->fw_major = d[0];
+            pad->fw_minor = d[1];
+            pad->type = d[2];
+        }
+        break;
+    case GAMEPAD_EV_FACTORY_CAL:
+    case GAMEPAD_EV_USER_CAL: {
+        // address (4, little-endian), length, data: ignore a late reply to the other read
+        const uint8_t *args = SETUP[pad->setup_step].args;
+        if (n < 5 || d[0] != args[0] || d[1] != args[1]) {
+            return GAMEPAD_EV_NONE;
+        }
+        if (n < 5u + args[4]) {
+            break;  // short: nothing to read, but the step is answered
+        }
+        const uint8_t *data = d + 5;
+        if (ev == GAMEPAD_EV_FACTORY_CAL) {
+            gamepad_parse_stick_cal(data, true, &pad->cal[0]);
+            gamepad_parse_stick_cal(data + 9, false, &pad->cal[1]);
+        } else {
+            if (data[0] == 0xB2 && data[1] == 0xA1) {  // magic: a user calibration is stored
+                gamepad_parse_stick_cal(data + 2, true, &pad->cal[0]);
+                pad->user_cal |= 1;
+            }
+            if (data[11] == 0xB2 && data[12] == 0xA1) {
+                gamepad_parse_stick_cal(data + 13, false, &pad->cal[1]);
+                pad->user_cal |= 2;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    pad->setup_step++;
+    pad->setup_tries = 0;
+    return ev;
 }
 
 void gamepad_disconnected(gamepad_t *pad) {
@@ -109,15 +181,11 @@ void gamepad_disconnected(gamepad_t *pad) {
     pad->input = NEUTRAL;
 }
 
-void gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len, uint64_t now_us) {
+gamepad_event_t gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len, uint64_t now_us) {
     if (!pad->connected || len == 0) {
-        return;
+        return GAMEPAD_EV_NONE;
     }
-    if (buf[0] == 0x21 && len >= 15 && pad->setup_step < SETUP_COUNT && pad->setup_tries > 0 &&
-        buf[14] == SETUP[pad->setup_step].subcmd && (buf[13] & 0x80)) {
-        pad->setup_step++;  // acknowledged: next subcommand
-        pad->setup_tries = 0;
-    }
+    gamepad_event_t ev = on_setup_reply(pad, buf, len);
     procon_input_t in;
     if (gamepad_parse_report(buf, len, &in)) {
         gamepad_window_t *w = &pad->window;
@@ -138,8 +206,17 @@ void gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len, uint64_t 
         pad->last_report_us = now_us;
         if (buf[0] == 0x30) {
             pad->full_mode = true;
+            if (pad->setup_step == 0) {
+                pad->setup_step = 1;  // full reports are flowing, so report mode took (its ACK went missing)
+                pad->setup_tries = 0;
+            }
         }
     }
+    return ev;
+}
+
+bool gamepad_setup_done(const gamepad_t *pad) {
+    return pad->setup_step >= SETUP_COUNT;
 }
 
 size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX]) {
@@ -155,11 +232,17 @@ size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX
     if (pad->setup_step >= SETUP_COUNT) {
         return 0;
     }
-    if (pad->setup_tries > 0 && now_us - pad->setup_sent_us < SETUP_RETRY_US) {
+    if (pad->setup_step == 0 && pad->setup_tries == 0 && !pad->have_report &&
+        now_us < pad->connected_us + GAMEPAD_FIRST_REPORT_WAIT_US) {
+        return 0;  // the controller isn't talking yet
+    }
+    bool mode_overdue = pad->setup_step == 0 && pad->setup_tries >= SETUP_TRIES;
+    if (pad->setup_tries > 0 &&
+        now_us - pad->setup_sent_us < (mode_overdue ? SETUP_MODE_RETRY_US : SETUP_RETRY_US)) {
         return 0;
     }
-    if (pad->setup_tries >= SETUP_TRIES) {
-        pad->setup_step++;  // never acknowledged; carry on (0x3F reports still work)
+    if (pad->setup_tries >= SETUP_TRIES && !mode_overdue) {
+        pad->setup_step++;  // never acknowledged: it only fed the log, carry on
         pad->setup_tries = 0;
         if (pad->setup_step >= SETUP_COUNT) {
             return 0;
@@ -170,10 +253,12 @@ size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX
     pad->counter = (uint8_t)((pad->counter + 1) & 0x0F);
     memcpy(out + 1, RUMBLE_NEUTRAL, sizeof(RUMBLE_NEUTRAL));
     out[9] = SETUP[pad->setup_step].subcmd;
-    out[10] = SETUP[pad->setup_step].arg;
-    pad->setup_tries++;
+    memcpy(out + 10, SETUP[pad->setup_step].args, SETUP[pad->setup_step].n);
+    if (pad->setup_tries < UINT8_MAX) {
+        pad->setup_tries++;
+    }
     pad->setup_sent_us = now_us;
-    return 11;
+    return 10u + SETUP[pad->setup_step].n;
 }
 
 void gamepad_send_failed(gamepad_t *pad) {

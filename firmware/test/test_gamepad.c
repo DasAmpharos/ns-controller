@@ -87,37 +87,150 @@ static void ack_report(uint8_t subcmd, uint8_t r[64]) {
     r[14] = subcmd;
 }
 
+// Hand-packed stick calibration values: (x, y) pairs, each 3 bytes (x low byte, y low nibble << 4 | x high
+// nibble, y high byte).
+static const uint8_t CAL_ABOVE[3] = {0xA4, 0x36, 0x5B};  // (0x6A4, 0x5B3)
+static const uint8_t CAL_CENTER[3] = {0xF0, 0xC7, 0x80};  // (0x7F0, 0x80C)
+static const uint8_t CAL_BELOW[3] = {0xD2, 0x15, 0x61};  // (0x5D2, 0x611)
+
+static void pack_cal(bool left, uint8_t out[9]) {
+    const uint8_t *order[3] = {CAL_ABOVE, CAL_CENTER, CAL_BELOW};  // left: above, centre, below
+    if (!left) {
+        order[0] = CAL_CENTER;  // right: centre, below, above
+        order[1] = CAL_BELOW;
+        order[2] = CAL_ABOVE;
+    }
+    for (int i = 0; i < 3; i++) {
+        memcpy(out + 3 * i, order[i], 3);
+    }
+}
+
+static bool cal_is_expected(const gamepad_stick_cal_t *c) {
+    return c->x_center == 0x7F0 && c->y_center == 0x80C && c->x_above == 0x6A4 && c->y_above == 0x5B3 &&
+           c->x_below == 0x5D2 && c->y_below == 0x611;
+}
+
+static void test_stick_cal(void) {
+    uint8_t left[9], right[9];
+    pack_cal(true, left);
+    pack_cal(false, right);
+    gamepad_stick_cal_t l, r;
+    gamepad_parse_stick_cal(left, true, &l);
+    gamepad_parse_stick_cal(right, false, &r);
+    EXPECT(cal_is_expected(&l), "left: above, centre, below");
+    EXPECT(cal_is_expected(&r), "right: centre, below, above decodes to the same values");
+}
+
+// A 0x21 reply to an SPI read (subcommand 0x10): address, length, then the bytes.
+static void spi_reply(uint8_t lo, uint8_t hi, uint8_t len, const uint8_t *data, uint8_t r[64]) {
+    ack_report(0x10, r);
+    r[15] = lo;
+    r[16] = hi;
+    r[19] = len;
+    memcpy(r + 20, data, len);
+}
+
 static void test_setup(void) {
     gamepad_t pad;
     uint8_t out[GAMEPAD_OUT_MAX], r[64];
+    uint8_t simple[12] = {0x3F, 0, 0, 8, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80};
     uint64_t t = 1000000;
 
     gamepad_connected(&pad, t);
-    size_t n = gamepad_poll(&pad, t, out);
+    EXPECT(gamepad_poll(&pad, t, out) == 0, "waits for the controller's first report");
+    gamepad_on_report(&pad, simple, sizeof(simple), t + 20000);
+    size_t n = gamepad_poll(&pad, t + 20000, out);
     EXPECT(n == 11 && out[0] == 0 && out[9] == 0x03 && out[10] == 0x30, "first: report mode 0x30 (n=%zu)", n);
     EXPECT(out[1] == 0x00 && out[2] == 0x01 && out[3] == 0x40, "neutral rumble");
-    EXPECT(gamepad_poll(&pad, t + 50000, out) == 0, "waits for the ACK");
+    EXPECT(gamepad_poll(&pad, t + 70000, out) == 0, "waits for the ACK");
 
     ack_report(0x30, r);  // an ACK for the wrong subcommand doesn't advance
-    gamepad_on_report(&pad, r, sizeof(r), t + 60000);
-    n = gamepad_poll(&pad, t + 110000, out);
+    EXPECT(gamepad_on_report(&pad, r, sizeof(r), t + 80000) == GAMEPAD_EV_NONE, "wrong ACK: no event");
+    n = gamepad_poll(&pad, t + 130000, out);
     EXPECT(n == 11 && out[0] == 1 && out[9] == 0x03, "retry with the next counter");
 
     ack_report(0x03, r);
-    gamepad_on_report(&pad, r, sizeof(r), t + 120000);
-    n = gamepad_poll(&pad, t + 120000, out);
+    EXPECT(gamepad_on_report(&pad, r, sizeof(r), t + 140000) == GAMEPAD_EV_SETUP_ACK, "report mode ACK");
+    n = gamepad_poll(&pad, t + 140000, out);
     EXPECT(n == 11 && out[0] == 2 && out[9] == 0x30 && out[10] == 0x01, "then player lights");
 
+    ack_report(0x30, r);
+    gamepad_on_report(&pad, r, sizeof(r), t + 150000);
+    n = gamepad_poll(&pad, t + 150000, out);
+    EXPECT(n == 10 && out[9] == 0x02, "then device info, no arguments (n=%zu)", n);
+
+    ack_report(0x02, r);
+    r[15] = 4;
+    r[16] = 0x33;
+    r[17] = 3;
+    EXPECT(gamepad_on_report(&pad, r, sizeof(r), t + 160000) == GAMEPAD_EV_DEVICE_INFO, "device info event");
+    EXPECT(pad.fw_major == 4 && pad.fw_minor == 0x33 && pad.type == 3, "device info read");
+
+    n = gamepad_poll(&pad, t + 160000, out);
+    EXPECT(n == 15 && out[9] == 0x10 && out[10] == 0x3D && out[11] == 0x60 && out[14] == 18,
+           "then SPI read 0x603D, 18 bytes (n=%zu)", n);
+
+    uint8_t block[22] = {0};
+    spi_reply(0x10, 0x80, 22, block, r);  // a late reply for the other address doesn't count
+    EXPECT(gamepad_on_report(&pad, r, sizeof(r), t + 170000) == GAMEPAD_EV_NONE, "reply for another address");
+
+    pack_cal(true, block);
+    pack_cal(false, block + 9);
+    spi_reply(0x3D, 0x60, 18, block, r);
+    EXPECT(gamepad_on_report(&pad, r, sizeof(r), t + 180000) == GAMEPAD_EV_FACTORY_CAL, "factory calibration event");
+    EXPECT(cal_is_expected(&pad.cal[0]) && cal_is_expected(&pad.cal[1]), "factory calibration read");
+
+    n = gamepad_poll(&pad, t + 180000, out);
+    EXPECT(n == 15 && out[9] == 0x10 && out[10] == 0x10 && out[11] == 0x80 && out[14] == 22,
+           "then SPI read 0x8010, 22 bytes");
+
+    memset(block, 0xFF, sizeof(block));  // left: no user calibration
+    block[11] = 0xB2;  // right: magic, then a calibration with a different centre
+    block[12] = 0xA1;
+    pack_cal(false, block + 13);
+    block[13] = 0x00;
+    block[14] = (uint8_t)((block[14] & 0xF0) | 0x08);  // right centre x = 0x800
+    spi_reply(0x10, 0x80, 22, block, r);
+    EXPECT(gamepad_on_report(&pad, r, sizeof(r), t + 190000) == GAMEPAD_EV_USER_CAL, "user calibration event");
+    EXPECT(pad.user_cal == 2, "right stick only (user_cal=%u)", pad.user_cal);
+    EXPECT(cal_is_expected(&pad.cal[0]), "left keeps the factory calibration");
+    EXPECT(pad.cal[1].x_center == 0x800 && pad.cal[1].y_center == 0x80C, "right takes the user calibration");
+
+    EXPECT(gamepad_setup_done(&pad), "setup done");
+    EXPECT(gamepad_poll(&pad, t + 400000, out) == 0, "nothing more to send");
+}
+
+static void test_setup_gives_up(void) {
+    gamepad_t pad;
+    uint8_t out[GAMEPAD_OUT_MAX];
+    uint64_t t = 1000000;
+
+    gamepad_connected(&pad, t);
+    EXPECT(gamepad_poll(&pad, t + GAMEPAD_FIRST_REPORT_WAIT_US - 1, out) == 0, "still waiting for a report");
+    EXPECT(gamepad_poll(&pad, t + GAMEPAD_FIRST_REPORT_WAIT_US, out) == 11, "silent controller: sent anyway");
+
+    uint64_t t0 = t + GAMEPAD_FIRST_REPORT_WAIT_US;
     int sent = 1;
-    for (uint64_t now = t + 120000; now < t + 2000000; now += 10000) {
+    for (uint64_t now = t0; now < t0 + 10000000; now += 10000) {
         sent += gamepad_poll(&pad, now, out) ? 1 : 0;
     }
-    EXPECT(sent == 5, "never acknowledged: 5 tries, then give up (%d)", sent);
-
-    for (int i = 0; i < 20; i++) {
-        gamepad_poll(&pad, t + 3000000 + (uint64_t)i * 200000, out);
-    }
+    EXPECT(sent == 14, "report mode is never given up: 5 tries, then once a second (%d)", sent);
+    EXPECT(out[9] == 0x03 && !gamepad_setup_done(&pad), "still asking for report mode");
     EXPECT(pad.counter < 16, "counter wraps at 16");
+
+    uint8_t full[64] = {0x30};
+    procon_input_t neutral = NEUTRAL;
+    procon_pack_input(&neutral, full + 2);
+    gamepad_on_report(&pad, full, sizeof(full), t0 + 10000000);
+    size_t n = gamepad_poll(&pad, t0 + 10000000, out);
+    EXPECT(n == 11 && out[9] == 0x30, "0x30 reports mean report mode took (ACK lost): on to player lights");
+
+    sent = 1;
+    for (uint64_t now = t0 + 10000000; now < t0 + 20000000; now += 10000) {
+        sent += gamepad_poll(&pad, now, out) ? 1 : 0;
+    }
+    EXPECT(sent == 20, "the other steps: 5 tries each, then given up (%d)", sent);
+    EXPECT(gamepad_setup_done(&pad), "setup done (given up)");
 }
 
 static void test_input_lifecycle(void) {
@@ -205,7 +318,9 @@ int main(void) {
     test_cod();
     test_full_report();
     test_simple_report();
+    test_stick_cal();
     test_setup();
+    test_setup_gives_up();
     test_input_lifecycle();
     test_window();
     test_merge();

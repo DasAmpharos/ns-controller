@@ -54,20 +54,27 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   grouped minor/patch, lock file maintenance, Pico SDK custom manager). The protocol spec moved here from the
   ns-automation coordination repo (now retired) and was corrected to match the code.
 
-- 2026-12-08: Bluetooth controller passthrough on the Pico itself (BTstack Classic HID host on the CYW43, polled
-  from the main loop, `src/bt_host.c` + hardware-free `src/gamepad.c`). Chosen over an `nsctl gamepad` on the brain so
+- 2026-12-08: Bluetooth controller passthrough on the Pico itself (BTstack Classic HID host on the CYW43,
+  `src/bt_host.c` + hardware-free `src/gamepad.c`). Chosen over an `nsctl gamepad` on the brain so
   no PC is in the loop. Controllers must be in Switch mode (Pro Controller reports; the Pico asks for full 0x30
-  reports). Input merges with the brain's (macros included since 2026-12-09). Protocol v1 gained `BT_PAIR` (0x40),
+  reports). Input merges with the brain's, macros included (see the next entry). Protocol v1 gained `BT_PAIR` (0x40),
   `BT_FORGET` (0x41) and status bits 6/7 without a version bump (additive; old nsctl ignores them). nsctl: `pair`,
-  `forget`. Built and unit-tested only; not yet tried with a controller on the Pico.
-- 2026-12-09: PR #5 had replaced, not extended, an earlier Bluetooth build that worked (flashed 2026-12-04 as
-  `0.2.0+06505e4-dirty`; source never committed and now lost; its logs are in homelab's `hunt.log`: ~98 reports/s,
-  max gap ~45 ms). The rewrite stuttered and held presses too long. Root cause: the 500 ms stale check compared the
-  main loop's start time with a report stamped later in the same pass; the unsigned difference wrapped and released
-  every held button until the next report (reports come in bursts ~40 ms apart). Also: BTstack now runs in poll mode
-  (`pico_cyw43_arch_none` had run it from a background interrupt, racing the main loop's state and log buffer); the
-  controller also counts while a macro plays (the RNG page runs ~10 min macros); per-press and 10 s report-timing
-  logs; LED no longer blinks per press while a controller is connected. The Pico's frequent `power-on` boots are the
+  `forget`.
+- 2026-12-08: two Bluetooth implementations combined into one PR (#7 + #8). #8 is the Dec 4 build (flashed as
+  `0.2.0+06505e4-dirty`, ~98 reports/s, max gap ~45 ms), written on the laptop before #5 and committed later: BTstack
+  on **core 1**, input handed to core 0 through a seqlock, logs through a queue, factory/user stick calibration read
+  at connect. #5 had rewritten it to run on the main loop; #7 fixed that rewrite's stutter (the 500 ms stale check
+  compared the loop's start time with a report stamped later in the same pass; the unsigned difference wrapped and
+  released every held button until the next report). Kept: #8's core 1 split (core 0 never touches the CYW43, so
+  the radio can't delay USB reports; the LED is driven from core 1 too), its handshake extras (wait for the first
+  report, device info, calibration logs, "Pro Controller" name match, reconnect timing) and its BOOTSEL lockout of
+  core 1; #5/#7's protocol (`BT_PAIR`/`BT_FORGET`, status bits 6/7), nsctl commands, `gamepad.c` merge, stale fix,
+  BTstack poll mode, per-press and 10 s timing logs, and merging during macros (the RNG page runs ~10 min macros).
+  Dropped: #8's `NS_BT_HOST`/`NS_BT_PASSTHROUGH` build flags (Bluetooth is always built for W boards) and its status
+  bit 6 meaning. New: core 0 releases the controller's input if core 1's heartbeat stops for 500 ms of core 0
+  running time (flash-write pauses don't count), and report mode is asked for once a second until it takes (the
+  stale release needs full reports; the other setup steps are still given up after 5 tries). The combined
+  build is unit-tested and builds for all four boards; not yet flashed. The Pico's frequent `power-on` boots are the
   Switch 2 power-cycling the dock's USB port during sleep, not crashes.
 
 ## Open items
@@ -83,10 +90,11 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   poll; compare `bInterval` 1 vs 8 on both consoles.
 - Burn-in: press every button on **System Settings → Controllers → Test Input Devices** and verify via the capture
   card, then a 24 h reset loop.
-- Bluetooth controller: both 8BitDos (`E4:17:D8:E9:9C:13`, `E4:17:D8:B2:CA:F8`) pair and connect. Still to check on
-  the poll-mode build: no stutter or late releases (compare its `bt: 10 s window` lines with the Dec 4 build's), stick
-  ranges (the lost build read the factory stick calibration; this one passes raw values) and Y direction (the 0x3F
-  fallback path is unverified), and whether a hunt's USB timing suffers while the radio is on.
+- Bluetooth controller: both 8BitDos (`E4:17:D8:E9:9C:13`, `E4:17:D8:B2:CA:F8`) pair and connect. Flash the
+  combined core 1 build and check: pairing, reconnect, BOOTSEL hold (core 1 lockout), no stutter or late releases
+  (`bt: 10 s window` lines vs. the Dec 4 build's), `timing:` loop max on core 0 with the radio busy, `log_drop=`.
+  Then stick ranges (the calibration is logged at connect; apply it if the raw range is off) and Y direction (the
+  0x3F fallback path is unverified).
 
 ## Working rules
 
