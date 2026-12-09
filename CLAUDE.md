@@ -53,6 +53,11 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 - 2026-11-23: the `firmware` branch was fast-forwarded into `main`; Renovate configured (`renovate.json`: weekly
   grouped minor/patch, lock file maintenance, Pico SDK custom manager). The protocol spec moved here from the
   ns-automation coordination repo (now retired) and was corrected to match the code.
+- 2026-12-04: Bluetooth HID host spike on core 1 (`NS_BT_HOST`, default OFF, so the production build is unchanged):
+  BTstack Classic `hid_host` from the Pico SDK pairs with a real Pro Controller / 8BitDo and publishes its input to
+  core 0 through a seqlock. Core 0 never touches the CYW43; core 1 logs through a queue; BOOTSEL polling parks core 1.
+  Status flag bit 6 `bt-controller` added to protocol v1 (additive, no version bump). `NS_BT_PASSTHROUGH` is a ten-line
+  experiment hook, not the final design.
 
 ## Open items
 
@@ -68,6 +73,9 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 - Burn-in: press every button on **System Settings → Controllers → Test Input Devices** and verify via the capture
   card, then a 24 h reset loop.
 - Gamepad passthrough in the nsctl CLI (`nsctl gamepad /dev/input/eventX`) was planned; not built.
+- Bluetooth controller passthrough: the spike (`-DNS_BT_HOST=ON`, see `firmware/README.md`) compiles but is
+  untested on hardware (pair the 8BitDo, rate and jitter, reconnect time, `loop_max_us` with BT on vs off). Full
+  passthrough still needs mode switching, macro override and stick calibration.
 
 ## Working rules
 

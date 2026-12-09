@@ -37,7 +37,15 @@ ACK_NAMES = {
     5: "MACRO_INCOMPLETE",
     6: "NOT_READY",
 }
-FLAG_NAMES = ["usb-mounted", "suspended", "handshake-done", "reports-flowing", "macro-running", "safety-release"]
+FLAG_NAMES = [
+    "usb-mounted",
+    "suspended",
+    "handshake-done",
+    "reports-flowing",
+    "macro-running",
+    "safety-release",
+    "bt-controller",
+]
 RESULT_NAMES = {0: "completed", 1: "aborted", 2: "safety"}
 RESET_NAMES = {0: "power-on", 1: "watchdog", 2: "reboot-command"}
 

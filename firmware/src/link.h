@@ -58,6 +58,7 @@ enum {
     STATUS_REPORTS_FLOWING = 1 << 3,
     STATUS_MACRO_RUNNING = 1 << 4,
     STATUS_SAFETY_RELEASE = 1 << 5,
+    STATUS_BT_CONTROLLER = 1 << 6,  // a Bluetooth controller is paired and streaming (NS_BT_HOST builds)
 };
 
 enum { MACRO_COMPLETED = 0, MACRO_ABORTED = 1, MACRO_SAFETY = 2 };

@@ -4,6 +4,8 @@
 // - UART0 (GP0 TX, GP1 RX, 1 Mbaud): framed protocol (link.c) -- SET_STATE, MACRO_LOAD/RUN/ABORT, STATUS, logs.
 // - Keyframe player (player.c) plays brain macros and the built-in BOOTSEL test sequences on the microsecond clock.
 // - Safety: if the brain goes quiet for 2 s and nothing is playing, everything is released. Watchdog 1 s.
+// - NS_BT_HOST builds only: core 1 runs a Bluetooth HID host (bt_host.c) that pairs with a real controller;
+//   core 0 (this file) only reads the state it publishes. NS_BT_PASSTHROUGH additionally forwards it to the Switch.
 #include <string.h>
 
 #include "bootsel.h"
@@ -18,7 +20,10 @@
 #include "serial.h"
 #include "tusb.h"
 
-#if defined(CYW43_WL_GPIO_LED_PIN)
+#if NS_BT_HOST
+#include "bt_host.h"
+#include "pico/multicore.h"
+#elif defined(CYW43_WL_GPIO_LED_PIN)
 #include "pico/cyw43_arch.h"
 #endif
 
@@ -29,6 +34,11 @@
 #define WATCHDOG_MS 1000
 #define LOG_RESERVE 2048  // TX bytes kept free for protocol replies
 #define REBOOT_MAGIC 0x6e734354  // in watchdog scratch[0]: the reboot was asked for
+#define BT_PAIR_PRESSES 5  // BOOTSEL presses that start Bluetooth pair mode (NS_BT_HOST builds)
+#define BT_LOG_MIN_US 500000  // bt input log: at most this often, and only on change
+#define BT_LOG_KEEPALIVE_US 10000000  // ... plus once per this while READY
+#define BT_HEARTBEAT_STALL_US 1000000
+#define BOOTSEL_LOCKOUT_US 500  // how long core 0 waits for core 1 to park itself before skipping a BOOTSEL poll
 
 static procon_t s_pc;
 static player_t s_player;
@@ -39,6 +49,15 @@ static int32_t s_brain_macro = -1;  // id of the brain macro playing, -1 for non
 static uint64_t s_macro_start_us;
 static bool s_safety_active;
 static uint64_t s_now_us;
+static uint64_t s_loop_max_us;  // longest gap between two main-loop iterations since the last stats line
+#if NS_BT_HOST
+static bt_state_t s_bt;  // latest state published by core 1, refreshed every loop by bt_poll()
+static uint32_t s_bt_rate_hz;
+#endif
+#if NS_BT_HOST && NS_BT_PASSTHROUGH
+static uint64_t s_last_set_state_us;  // when the brain last sent SET_STATE
+static bool s_pt_active;  // the Bluetooth controller currently owns the emulated input
+#endif
 
 static struct {
     uint32_t rx;
@@ -90,7 +109,9 @@ static bool s_led_ok;
 static bool s_led_on;
 
 static void led_init(void) {
-#if defined(CYW43_WL_GPIO_LED_PIN)
+#if NS_BT_HOST
+    s_led_ok = true;  // core 1 owns the CYW43 (and so the LED); led_set() hands it the wish
+#elif defined(CYW43_WL_GPIO_LED_PIN)
     s_led_ok = cyw43_arch_init() == 0;  // Pico W: the LED hangs off the wireless chip
 #elif defined(PICO_DEFAULT_LED_PIN)
     gpio_init(PICO_DEFAULT_LED_PIN);
@@ -104,7 +125,9 @@ static void led_set(bool on) {
         return;
     }
     s_led_on = on;
-#if defined(CYW43_WL_GPIO_LED_PIN)
+#if NS_BT_HOST
+    bt_host_set_led(on);
+#elif defined(CYW43_WL_GPIO_LED_PIN)
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
 #elif defined(PICO_DEFAULT_LED_PIN)
     gpio_put(PICO_DEFAULT_LED_PIN, on);
@@ -275,6 +298,9 @@ static bool link_set_state(void *ctx, const procon_input_t *state) {
     if (s_player.running) {
         return false;
     }
+#if NS_BT_HOST && NS_BT_PASSTHROUGH
+    s_last_set_state_us = time_us_64();
+#endif
     set_input(state);
     return true;
 }
@@ -302,6 +328,9 @@ static uint8_t status_flags(void) {
     f |= (s_pc.reports_enabled && tud_ready() && s_now_us - s_last_report_us < 100000) ? STATUS_REPORTS_FLOWING : 0;
     f |= s_player.running ? STATUS_MACRO_RUNNING : 0;
     f |= s_safety_active ? STATUS_SAFETY_RELEASE : 0;
+#if NS_BT_HOST
+    f |= s_bt.phase == BT_PHASE_READY ? STATUS_BT_CONTROLLER : 0;
+#endif
     return f;
 }
 
@@ -337,6 +366,11 @@ static void link_task(uint64_t now_us) {
     }
     // Safety release: the brain went quiet. A playing macro is allowed to finish (it ends neutral).
     bool silent = link_silent(&s_link, now_us);
+#if NS_BT_HOST && NS_BT_PASSTHROUGH
+    if (s_pt_active) {
+        silent = false;  // a person holding the Bluetooth controller is not a stuck button
+    }
+#endif
     if (silent && !s_player.running && !input_neutral()) {
         log_printf("safety: no word from the brain for %d ms; releasing everything", LINK_SAFETY_TIMEOUT_US / 1000);
         release_all();
@@ -358,6 +392,13 @@ static void status_task(void) {
 // ---- BOOTSEL test sequences ---------------------------------------------------------------------------
 
 static void on_presses(int count) {
+#if NS_BT_HOST
+    if (count == BT_PAIR_PRESSES) {
+        log_printf("bt: %d BOOTSEL presses: asking for pair mode", count);
+        bt_request_pair();
+        return;
+    }
+#endif
     if (count < 1 || count > SEQUENCE_COUNT) {
         log_printf("test: %d presses; use 1-%d", count, SEQUENCE_COUNT);
         return;
@@ -371,6 +412,23 @@ static void on_presses(int count) {
     play(seq, -1);
 }
 
+// BOOTSEL shares the flash chip-select line, so bootsel_pressed() stops all flash access. Core 1 executes from
+// flash too, so in Bluetooth builds it is parked for the duration. If that fails (core 1 not up yet, or busy in
+// a flash write), the poll is skipped and the previous reading stands, so no phantom release/press edge appears.
+static bool bootsel_read(bool previous) {
+#if NS_BT_HOST
+    if (!bt_core1_lockout_ready() || !multicore_lockout_start_timeout_us(BOOTSEL_LOCKOUT_US)) {
+        return previous;
+    }
+    bool pressed = bootsel_pressed();
+    multicore_lockout_end_timeout_us(BOOTSEL_LOCKOUT_US);
+    return pressed;
+#else
+    (void)previous;
+    return bootsel_pressed();
+#endif
+}
+
 static void button_task(uint64_t now_us) {
     static uint64_t next_poll_us, last_edge_us;
     static bool was_pressed;
@@ -380,7 +438,7 @@ static void button_task(uint64_t now_us) {
         return;
     }
     next_poll_us = now_us + BUTTON_POLL_US;
-    bool pressed = bootsel_pressed();
+    bool pressed = bootsel_read(was_pressed);
     if (pressed != was_pressed) {
         was_pressed = pressed;
         last_edge_us = now_us;
@@ -401,6 +459,77 @@ static void button_task(uint64_t now_us) {
     }
 }
 
+// ---- Bluetooth controller (core 1 does the work; this side only reads and logs) -----------------------------
+
+#if NS_BT_HOST
+static void bt_poll(uint64_t now_us) {
+    static uint32_t last_hb;
+    static uint64_t hb_change_us;
+    static bool hb_started, hb_stalled;
+    static procon_input_t logged_input;
+    static uint64_t last_log_us, rate_us;
+    static uint32_t rate_reports;
+
+    log_poll();
+
+    bt_state_t st;
+    bt_state_snapshot(&st);
+    if (st.phase != s_bt.phase) {
+        log_printf("bt: phase %s -> %s", bt_phase_name(s_bt.phase), bt_phase_name(st.phase));
+    }
+    s_bt = st;
+
+    // Core 1 heartbeat: core 0 never waits for it, but a stopped core 1 is worth one log line.
+    uint32_t hb = bt_core1_heartbeat();
+    if (hb != last_hb) {
+        last_hb = hb;
+        hb_change_us = now_us;
+        hb_started = true;
+        if (hb_stalled) {
+            hb_stalled = false;
+            log_printf("bt: core 1 heartbeat resumed");
+        }
+    } else if (hb_started && !hb_stalled && now_us - hb_change_us > BT_HEARTBEAT_STALL_US) {
+        hb_stalled = true;
+        log_printf("bt: core 1 heartbeat stopped for >%d ms (USB side keeps running)", BT_HEARTBEAT_STALL_US / 1000);
+    }
+
+    // Report rate over 1 s windows
+    if (now_us - rate_us >= 1000000) {
+        s_bt_rate_hz = (uint32_t)((st.reports - rate_reports) * 1000000ull / (now_us - rate_us));
+        rate_reports = st.reports;
+        rate_us = now_us;
+    }
+
+    if (st.phase == BT_PHASE_READY) {
+        bool changed = memcmp(&st.input, &logged_input, sizeof(st.input)) != 0;
+        if ((changed && now_us - last_log_us >= BT_LOG_MIN_US) || now_us - last_log_us >= BT_LOG_KEEPALIVE_US) {
+            logged_input = st.input;
+            last_log_us = now_us;
+            log_printf("bt: buttons=0x%06lx L=(%03x,%03x) R=(%03x,%03x) bat=%x rate=%luHz", (unsigned long)st.input.buttons,
+                       st.input.lx, st.input.ly, st.input.rx, st.input.ry, st.battery, (unsigned long)s_bt_rate_hz);
+        }
+    }
+}
+#endif
+
+#if NS_BT_HOST && NS_BT_PASSTHROUGH
+// Experiment hook, not the final design: while a Bluetooth controller is READY and neither a macro nor the brain
+// (SET_STATE in the last 2 s) holds the input, the Switch sees the Bluetooth controller.
+static void passthrough_task(uint64_t now_us) {
+    bool brain_recent = s_last_set_state_us && now_us - s_last_set_state_us < LINK_SAFETY_TIMEOUT_US;
+    if (s_bt.phase == BT_PHASE_READY && !s_player.running && !brain_recent) {
+        set_input(&s_bt.input);
+        s_pt_active = true;
+    } else if (s_pt_active) {
+        s_pt_active = false;
+        if (!s_player.running && !brain_recent) {
+            release_all();  // controller went away mid-press: don't leave the last state held
+        }
+    }
+}
+#endif
+
 static void stats_task(uint64_t now_us) {
     static uint64_t next_us = STATS_INTERVAL_US;
     if (now_us < next_us) {
@@ -408,10 +537,15 @@ static void stats_task(uint64_t now_us) {
     }
     next_us += STATS_INTERVAL_US;
     log_printf("stats: flags=0x%02x lights=0x%02x rx=%lu rumble=%lu replies=%lu inputs=%lu link_bad=%lu "
-               "rx_overflow=%lu",
+               "rx_overflow=%lu loop_max_us=%lu",
                status_flags(), s_pc.player_lights, (unsigned long)s_stats.rx, (unsigned long)s_stats.rx_rumble,
                (unsigned long)s_stats.tx_replies, (unsigned long)s_stats.tx_reports, (unsigned long)s_link.bad_frames,
-               (unsigned long)serial_rx_overflows());
+               (unsigned long)serial_rx_overflows(), (unsigned long)s_loop_max_us);
+    s_loop_max_us = 0;
+#if NS_BT_HOST
+    log_printf("stats: bt_phase=%s bt_reports=%lu bt_logdrop=%lu", bt_phase_name(s_bt.phase),
+               (unsigned long)s_bt.reports, (unsigned long)log_dropped());
+#endif
 }
 
 int main(void) {
@@ -429,18 +563,34 @@ int main(void) {
                reset_reason == 1 ? " -- rebooted by WATCHDOG" : "");
 
     led_init();
+#if NS_BT_HOST
+    bt_host_start();
+#endif
     procon_init(&s_pc);
     tud_init(0);
     watchdog_enable(WATCHDOG_MS, true);
 
+    uint64_t prev_loop_us = 0;
     while (true) {
         uint64_t now_us = time_us_64();
         s_now_us = now_us;
+        if (prev_loop_us && now_us - prev_loop_us > s_loop_max_us) {
+            s_loop_max_us = now_us - prev_loop_us;
+        }
+        prev_loop_us = now_us;
         tud_task();
         usb_tx_task(now_us);
         link_task(now_us);
         button_task(now_us);
         player_task(now_us);
+#if NS_BT_HOST
+        bt_poll(now_us);
+#else
+        log_poll();
+#endif
+#if NS_BT_HOST && NS_BT_PASSTHROUGH
+        passthrough_task(now_us);
+#endif
         usb_tx_task(now_us);  // push a state change immediately rather than next iteration
         status_task();
         led_task(now_us);

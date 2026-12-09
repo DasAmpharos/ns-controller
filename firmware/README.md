@@ -107,3 +107,45 @@ Switch 2 handheld):
    can reset or hang Pico boards; note whether it recovers on its own.
 
 Record the result and any odd log lines per setup. If the handshake stalls, the last `rx`/`tx` lines show where.
+
+## Bluetooth controller host (experimental, `-DNS_BT_HOST=ON`)
+
+A spike toward passing a real controller (the 8BitDo Ultimate 2 in Switch mode, which presents as a Pro Controller
+`057e:2009`) through to the Switch. The Pico 2 W's CYW43 acts as a Bluetooth Classic **HID host** on **core 1**, using
+BTstack from the Pico SDK (needs the SDK's `lib/btstack` submodule). Core 0 is unchanged apart from reading what core 1
+publishes, so USB emulation, the brain link and macro playback behave as before. **Off by default**: the production
+build does not contain any of this.
+
+```sh
+cmake -S . -B build-pico2w-bt -DPICO_BOARD=pico2_w -DNS_BT_HOST=ON && cmake --build build-pico2w-bt -j
+# optional: -DNS_BT_PASSTHROUGH=ON also forwards the Bluetooth controller to the Switch (see below)
+```
+
+| Source | Role |
+|---|---|
+| `src/bt_host.c` | Core 1: CYW43 + BTstack, pairing, reconnect, Pro Controller handshake, publishes input |
+| `src/bt_procon.c` | Hardware-free: subcommand output reports, input report and reply decoding, stick calibration decoding (host-tested) |
+| `src/bt_shared.h` | Seqlock that hands the latest input from core 1 to core 0 without blocking either |
+| `src/btstack_config.h` | BTstack configuration (Classic only; LE, SCO and audio off) |
+
+**Pairing.** Pair mode (inquiry for a gamepad, 10 s runs, 60 s in total) starts when no controller is bonded at boot, or
+on **5 BOOTSEL presses**. Put the controller in pairing mode (8BitDo: hold its pair button) and watch the logs for
+`bt: inquiry: ...`, `bt: connecting ...`, `bt: device info ...` and finally `bt: READY`. The bond is stored in flash
+(two sectors at the end of flash, by the SDK's BTstack flash bank), so afterwards the controller reconnects by itself when
+powered on; the Pico also tries the bonded controller once at boot. Writing a new link key (pairing) pauses core 0 for
+tens of milliseconds because flash writes stop both cores.
+
+**LED.** The LED is driven from core 1 in this build, with the same patterns as above. The player-1 LED on the
+controller itself lights once the handshake is done.
+
+**Logs.** `bt:` lines through the usual log channel (`nsctl monitor`): phase changes, inquiry results (address, class of
+device, name), handshake steps, stick calibration, reconnect timing (`+N ms since the controller paged us`), a decoded input
+line (at most every 500 ms, on change, and every 10 s), and a 10 s report-rate / jitter window. The 60 s `stats:` line gains
+`loop_max_us=` (longest main-loop gap on core 0, in all builds) and, in BT builds, `bt_phase= bt_reports= bt_logdrop=`.
+`nsctl status` shows `bt-controller` while a controller is streaming.
+
+**Passthrough hook.** With `-DNS_BT_PASSTHROUGH=ON`, whenever no macro is running and the brain has not sent `SET_STATE`
+for 2 s, the Bluetooth controller's input is sent to the Switch. This is a ten-line experiment, not the final design
+(no mode switching, no calibration remap, no macro lock-out).
+
+Not supported: IMU, rumble, BLE, Wi-Fi. `pico`/`pico2` boards (no radio) refuse `NS_BT_HOST`.

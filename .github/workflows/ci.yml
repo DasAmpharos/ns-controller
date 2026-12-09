@@ -52,6 +52,8 @@ jobs:
       fail-fast: false
       matrix:
         board: [pico_w, pico2_w]
+        # The Bluetooth HID host (-DNS_BT_HOST=ON) is optional and off in the production build; keep it compiling.
+        bt_host: ["OFF", "ON"]
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain
@@ -70,6 +72,6 @@ jobs:
       - name: Build
         working-directory: firmware
         run: |
-          cmake -S . -B build -DPICO_BOARD=${{ matrix.board }}
+          cmake -S . -B build -DPICO_BOARD=${{ matrix.board }} -DNS_BT_HOST=${{ matrix.bt_host }}
           cmake --build build -j
           test -s build/ns_controller_fw.uf2

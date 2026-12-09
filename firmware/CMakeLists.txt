@@ -40,6 +40,17 @@ add_custom_command(
     DEPENDS ${CMAKE_CURRENT_LIST_DIR}/tools/macro2c.py ${SEQUENCE_FILES}
     COMMENT "Compiling test sequences")
 
+# Optional Bluetooth HID host on core 1 (pairs with a real Pro Controller / 8BitDo). Off by default: the production
+# build is unchanged. Needs a wireless board (pico_w, pico2_w) and the SDK's lib/btstack submodule.
+option(NS_BT_HOST "Bluetooth HID host on core 1 (experimental)" OFF)
+option(NS_BT_PASSTHROUGH "With NS_BT_HOST: forward the Bluetooth controller to the Switch when nothing else drives it" OFF)
+if (NS_BT_HOST AND NOT PICO_CYW43_SUPPORTED)
+    message(FATAL_ERROR "NS_BT_HOST needs a wireless board (PICO_BOARD=pico_w or pico2_w), not ${PICO_BOARD}")
+endif ()
+if (NS_BT_PASSTHROUGH AND NOT NS_BT_HOST)
+    message(FATAL_ERROR "NS_BT_PASSTHROUGH needs NS_BT_HOST=ON")
+endif ()
+
 add_executable(ns_controller_fw
     src/main.c
     src/bootsel.c
@@ -56,7 +67,17 @@ target_compile_definitions(ns_controller_fw PRIVATE FW_VERSION="${FW_VERSION}" F
                            PICO_BOARD="${PICO_BOARD}")
 target_compile_options(ns_controller_fw PRIVATE -Wall -Wextra)
 target_link_libraries(ns_controller_fw PRIVATE pico_stdlib pico_bootrom hardware_uart hardware_watchdog tinyusb_device)
-if (PICO_CYW43_SUPPORTED)
+if (NS_BT_HOST)
+    target_sources(ns_controller_fw PRIVATE src/bt_host.c src/bt_procon.c)
+    # The Wi-Fi side (and lwIP) stays unused, as with pico_cyw43_arch_none
+    target_compile_definitions(ns_controller_fw PRIVATE NS_BT_HOST=1 CYW43_LWIP=0)
+    if (NS_BT_PASSTHROUGH)
+        target_compile_definitions(ns_controller_fw PRIVATE NS_BT_PASSTHROUGH=1)
+    endif ()
+    # src/ (already on the include path) holds btstack_config.h
+    target_link_libraries(ns_controller_fw PRIVATE pico_btstack_classic pico_btstack_cyw43 pico_cyw43_arch_poll
+                                                    pico_multicore)
+elseif (PICO_CYW43_SUPPORTED)
     target_link_libraries(ns_controller_fw PRIVATE pico_cyw43_arch_none)
 endif ()
 

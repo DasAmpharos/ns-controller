@@ -85,7 +85,9 @@ loaded so far; a gap → `BAD_ARG`). Loading a new `macro_id` discards a partly 
 `ns-controller 0.2.0+d97e518 (pico2_w)`.
 
 `STATUS.flags`: bit0 USB mounted, bit1 host suspended (Switch asleep), bit2 Pro Controller handshake complete,
-bit3 input reports flowing, bit4 macro running, bit5 safety release active.
+bit3 input reports flowing, bit4 macro running, bit5 safety release active, bit6 a Bluetooth controller is paired
+and streaming (only firmware built with `NS_BT_HOST`; always 0 otherwise). Bit 6 is additive, so there is no version bump
+(nsctl ignores flag bits it has no name for).
 
 ACK status: `0 OK, 1 BUSY, 2 BAD_ARG, 3 UNKNOWN_TYPE, 4 VERSION_MISMATCH, 5 MACRO_INCOMPLETE, 6 NOT_READY`.
 
