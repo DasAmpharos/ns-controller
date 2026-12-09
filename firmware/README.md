@@ -20,12 +20,17 @@ input reports. **Press the Pico's BOOTSEL button to play a built-in test** (see 
 
 ## Build
 
+From the repository root, `make build` (Pico 2 W into `build-pico2w/`; `BOARD=pico_w` and so on for the others),
+`make test` (host unit tests), `make build-all`; `make` lists every target. The Makefile picks up the Arm toolchain
+under `~/.pico-sdk/toolchain` and the host `cc` wrappers in `~/.pico-sdk/bin` (the VS Code Pico extension's layout).
+
 Needs `gcc-arm-none-eabi`, `cmake`, and the Pico SDK with the `tinyusb`, `cyw43-driver` and `btstack` submodules.
-CMake finds the SDK at `$PICO_SDK_PATH` or `~/.pico-sdk/sdk/2.2.0`:
+CMake finds the SDK at `$PICO_SDK_PATH` or `~/.pico-sdk/sdk/<PICO_SDK_VERSION>` (`CMakeLists.txt`, now 2.3.1).
+By hand:
 
 ```sh
-git clone --depth 1 --branch 2.2.0 https://github.com/raspberrypi/pico-sdk ~/.pico-sdk/sdk/2.2.0
-git -C ~/.pico-sdk/sdk/2.2.0 submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver lib/btstack
+git clone --depth 1 --branch 2.3.1 https://github.com/raspberrypi/pico-sdk ~/.pico-sdk/sdk/2.3.1
+git -C ~/.pico-sdk/sdk/2.3.1 submodule update --init --depth 1 lib/tinyusb lib/cyw43-driver lib/btstack
 
 cmake -S . -B build-pico2w -DPICO_BOARD=pico2_w && cmake --build build-pico2w -j   # Pico 2 W
 cmake -S . -B build && cmake --build build -j     # Pico W (default); pico / pico2 for boards without wireless
@@ -38,7 +43,8 @@ This needs the gRPC-era `ns_controller` package.
 ## Flash
 
 Hold **BOOTSEL** while plugging the Pico into a computer. It mounts as `RP2350` (Pico 2 W) or `RPI-RP2` (Pico W).
-Copy the matching `ns_controller_fw.uf2` onto it and it reboots into the firmware.
+Copy the matching `ns_controller_fw.uf2` onto it and it reboots into the firmware. `make flash` builds, mounts the
+drive if needed and copies it.
 
 No toolchain needed: every CI run keeps the built firmware as artifacts, `ns_controller_fw-pico2_w` and
 `ns_controller_fw-pico_w` (the `.uf2`, plus the `.elf` for flashing over SWD with the Debug Probe). Download one from
