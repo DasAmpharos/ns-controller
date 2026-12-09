@@ -146,7 +146,10 @@ size_t gamepad_poll(gamepad_t *pad, uint64_t now_us, uint8_t out[GAMEPAD_OUT_MAX
     if (!pad->connected) {
         return 0;
     }
-    if (pad->full_mode && now_us - pad->last_report_us > GAMEPAD_STALE_US) {
+    // now_us may be older than the last report (the caller took it before this pass's reports came in): compare
+    // so that can't wrap around to "stale". That bug released every held button whenever a report arrived early
+    // in the main loop pass, until the next report, the stutter seen on 2026-12-08.
+    if (pad->full_mode && now_us > pad->last_report_us + GAMEPAD_STALE_US) {
         pad->input = NEUTRAL;  // a held button can't stick if the controller drops off without a disconnect
     }
     if (pad->setup_step >= SETUP_COUNT) {

@@ -62,7 +62,9 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   `forget`. Built and unit-tested only; not yet tried with a controller on the Pico.
 - 2026-12-09: PR #5 had replaced, not extended, an earlier Bluetooth build that worked (flashed 2026-12-04 as
   `0.2.0+06505e4-dirty`; source never committed and now lost; its logs are in homelab's `hunt.log`: ~98 reports/s,
-  max gap ~45 ms). The rewrite stuttered and held presses too long. Fixes: BTstack now runs in poll mode
+  max gap ~45 ms). The rewrite stuttered and held presses too long. Root cause: the 500 ms stale check compared the
+  main loop's start time with a report stamped later in the same pass; the unsigned difference wrapped and released
+  every held button until the next report (reports come in bursts ~40 ms apart). Also: BTstack now runs in poll mode
   (`pico_cyw43_arch_none` had run it from a background interrupt, racing the main loop's state and log buffer); the
   controller also counts while a macro plays (the RNG page runs ~10 min macros); per-press and 10 s report-timing
   logs; LED no longer blinks per press while a controller is connected. The Pico's frequent `power-on` boots are the

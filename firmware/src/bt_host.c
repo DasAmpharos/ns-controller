@@ -301,7 +301,8 @@ static void log_window(uint64_t now_us) {
 void bt_host_task(uint64_t now_us) {
     uint64_t start_us = time_us_64();
     cyw43_arch_poll();  // runs BTstack (poll mode): every callback above happens in here
-    uint32_t poll_us = (uint32_t)(time_us_64() - start_us);
+    now_us = time_us_64();  // the reports just handled are stamped later than the caller's now_us
+    uint32_t poll_us = (uint32_t)(now_us - start_us);
     if (poll_us > s_poll_max_us) {
         s_poll_max_us = poll_us;
     }

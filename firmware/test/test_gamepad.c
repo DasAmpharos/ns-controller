@@ -139,6 +139,12 @@ static void test_input_lifecycle(void) {
     got = gamepad_input(&pad);
     EXPECT(same(&got, &NEUTRAL), "released when reports stop");
 
+    // A report stamped after the poll's now_us (it arrived during the same main loop pass) is fresh, not stale.
+    gamepad_on_report(&pad, r, sizeof(r), t + 1000000);
+    gamepad_poll(&pad, t + 1000000 - 300, out);
+    got = gamepad_input(&pad);
+    EXPECT(same(&got, &a), "a report newer than now_us doesn't count as stale");
+
     gamepad_on_report(&pad, r, sizeof(r), t + 2000000);
     gamepad_disconnected(&pad);
     got = gamepad_input(&pad);
