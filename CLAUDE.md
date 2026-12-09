@@ -57,9 +57,16 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 - 2026-12-08: Bluetooth controller passthrough on the Pico itself (BTstack Classic HID host on the CYW43, polled
   from the main loop, `src/bt_host.c` + hardware-free `src/gamepad.c`). Chosen over an `nsctl gamepad` on the brain so
   no PC is in the loop. Controllers must be in Switch mode (Pro Controller reports; the Pico asks for full 0x30
-  reports). Input merges with the brain's only while no macro plays. Protocol v1 gained `BT_PAIR` (0x40),
+  reports). Input merges with the brain's (macros included since 2026-12-09). Protocol v1 gained `BT_PAIR` (0x40),
   `BT_FORGET` (0x41) and status bits 6/7 without a version bump (additive; old nsctl ignores them). nsctl: `pair`,
   `forget`. Built and unit-tested only; not yet tried with a controller on the Pico.
+- 2026-12-09: PR #5 had replaced, not extended, an earlier Bluetooth build that worked (flashed 2026-12-04 as
+  `0.2.0+06505e4-dirty`; source never committed and now lost; its logs are in homelab's `hunt.log`: ~98 reports/s,
+  max gap ~45 ms). The rewrite stuttered and held presses too long. Fixes: BTstack now runs in poll mode
+  (`pico_cyw43_arch_none` had run it from a background interrupt, racing the main loop's state and log buffer); the
+  controller also counts while a macro plays (the RNG page runs ~10 min macros); per-press and 10 s report-timing
+  logs; LED no longer blinks per press while a controller is connected. The Pico's frequent `power-on` boots are the
+  Switch 2 power-cycling the dock's USB port during sleep, not crashes.
 
 ## Open items
 
@@ -74,9 +81,10 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   poll; compare `bInterval` 1 vs 8 on both consoles.
 - Burn-in: press every button on **System Settings → Controllers → Test Input Devices** and verify via the capture
   card, then a 24 h reset loop.
-- Bluetooth controller: first hardware test (pair the 8BitDo, `E4:17:D8:E9:9C:13`, currently paired to quasar),
-  check stick ranges and Y direction (the 0x3F fallback path is unverified), and whether a hunt's USB timing suffers
-  while the radio is on.
+- Bluetooth controller: both 8BitDos (`E4:17:D8:E9:9C:13`, `E4:17:D8:B2:CA:F8`) pair and connect. Still to check on
+  the poll-mode build: no stutter or late releases (compare its `bt: 10 s window` lines with the Dec 4 build's), stick
+  ranges (the lost build read the factory stick calibration; this one passes raw values) and Y direction (the 0x3F
+  fallback path is unverified), and whether a hunt's USB timing suffers while the radio is on.
 
 ## Working rules
 

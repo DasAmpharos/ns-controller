@@ -3,8 +3,8 @@
 // - USB: Pro Controller descriptors + handshake (procon.c), input report every 8 ms or on any state change.
 // - UART0 (GP0 TX, GP1 RX, 1 Mbaud): framed protocol (link.c) -- SET_STATE, MACRO_LOAD/RUN/ABORT, STATUS, logs.
 // - Keyframe player (player.c) plays brain macros and the built-in BOOTSEL test sequences on the microsecond clock.
-// - Bluetooth (bt_host.c, Pico W / Pico 2 W): a paired controller in Switch mode adds its input to the brain's
-//   while no macro plays. Hold BOOTSEL 3 s (or `nsctl pair`) to pair one.
+// - Bluetooth (bt_host.c, Pico W / Pico 2 W): a paired controller in Switch mode adds its input to the brain's,
+//   macros included. Hold BOOTSEL 3 s (or `nsctl pair`) to pair one.
 // - Safety: if the brain goes quiet for 2 s and nothing is playing, everything is released. Watchdog 1 s.
 #include <string.h>
 
@@ -31,11 +31,12 @@
 #define BUTTON_GAP_US 700000  // presses closer together than this count as one multi-press
 #define BUTTON_PAIR_HOLD_US 3000000  // holding BOOTSEL this long opens a Bluetooth pairing window
 #define STATS_INTERVAL_US 60000000
+#define TIMING_INTERVAL_US 10000000  // main loop timing, logged this often while a Bluetooth controller is connected
 #define WATCHDOG_MS 1000
 #define LOG_RESERVE 2048  // TX bytes kept free for protocol replies
 #define REBOOT_MAGIC 0x6e734354  // in watchdog scratch[0]: the reboot was asked for
 
-static procon_t s_pc;  // s_pc.input is what the Switch sees: s_brain, plus the Bluetooth controller when idle
+static procon_t s_pc;  // s_pc.input is what the Switch sees: s_brain plus the Bluetooth controller
 static procon_input_t s_brain;  // SET_STATE / the playing macro
 static player_t s_player;
 static link_t s_link;
@@ -52,6 +53,8 @@ static struct {
     uint32_t tx_replies;
     uint32_t tx_reports;
     uint32_t mounts;
+    uint32_t loop_max_us;  // longest main loop pass since the last timing line
+    uint32_t led_max_us;  // longest LED update (on the Pico W, a command to the wireless chip)
 } s_stats;
 
 static inline uint8_t timer_byte(uint64_t now_us) {
@@ -68,13 +71,11 @@ static void set_input(const procon_input_t *in) {
     s_brain = *in;
 }
 
-// What the Switch sees. A playing macro owns the controller outright, so a bumped Bluetooth button can't spoil it.
+// What the Switch sees: the brain's state (SET_STATE or the playing macro) with the Bluetooth controller on top.
+// The controller counts during macros too, so the player can move during a long timed wait.
 static void compose_input(void) {
-    procon_input_t out = s_brain;
-    if (!s_player.running) {
-        procon_input_t pad = bt_host_input();
-        out = gamepad_merge(&s_brain, &pad);
-    }
+    procon_input_t pad = bt_host_input();
+    procon_input_t out = gamepad_merge(&s_brain, &pad);
     if (memcmp(&s_pc.input, &out, sizeof(out)) != 0) {
         s_pc.input = out;
         s_input_dirty = true;  // send a report now instead of waiting for the keepalive
@@ -121,7 +122,12 @@ static void led_set(bool on) {
     }
     s_led_on = on;
 #if defined(CYW43_WL_GPIO_LED_PIN)
+    uint64_t start_us = time_us_64();
     cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, on);
+    uint32_t us = (uint32_t)(time_us_64() - start_us);
+    if (us > s_stats.led_max_us) {
+        s_stats.led_max_us = us;
+    }
 #elif defined(PICO_DEFAULT_LED_PIN)
     gpio_put(PICO_DEFAULT_LED_PIN, on);
 #endif
@@ -130,7 +136,8 @@ static void led_set(bool on) {
 // Blink codes:
 //   fast blink (5 Hz)        not configured by a host
 //   slow blink (1 Hz)        configured, waiting for the Switch to start input reports
-//   solid, off during press  input reports flowing (blinks off whenever a button is held)
+//   solid, off during press  input reports flowing (blinks off whenever a button is held; stays solid while a
+//                            Bluetooth controller is connected, since on the Pico W each blink stalls the loop)
 //   short flash every 2 s    USB suspended (console asleep)
 //   double flash every 1 s   Bluetooth pairing window open
 static void led_task(uint64_t now_us) {
@@ -145,7 +152,7 @@ static void led_task(uint64_t now_us) {
     } else if (!s_pc.reports_enabled) {
         on = (ms / 500) % 2;
     } else {
-        on = s_pc.input.buttons == 0;
+        on = bt_host_connected() || s_pc.input.buttons == 0;
     }
     led_set(on);
 }
@@ -450,6 +457,24 @@ static void stats_task(uint64_t now_us) {
                (unsigned long)serial_rx_overflows());
 }
 
+static void timing_task(uint64_t now_us) {  // now_us: when this loop pass started
+    static uint64_t next_us;
+    uint32_t loop_us = (uint32_t)(time_us_64() - now_us);
+    if (loop_us > s_stats.loop_max_us) {
+        s_stats.loop_max_us = loop_us;
+    }
+    if (now_us < next_us) {
+        return;
+    }
+    next_us = now_us + TIMING_INTERVAL_US;
+    if (bt_host_connected()) {
+        log_printf("timing: loop max %lu us, led max %lu us", (unsigned long)s_stats.loop_max_us,
+                   (unsigned long)s_stats.led_max_us);
+    }
+    s_stats.loop_max_us = 0;
+    s_stats.led_max_us = 0;
+}
+
 int main(void) {
     uint8_t reset_reason = 0;  // power on
     if (watchdog_caused_reboot()) {
@@ -488,6 +513,7 @@ int main(void) {
         led_task(now_us);
         stats_task(now_us);
         serial_drain();
+        timing_task(now_us);
         watchdog_update();
     }
 }

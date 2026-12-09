@@ -149,6 +149,36 @@ static void test_input_lifecycle(void) {
     EXPECT(gamepad_poll(&pad, t + 2200000, out) == 0, "nothing sent while disconnected");
 }
 
+static void test_window(void) {
+    gamepad_t pad;
+    uint8_t full[64] = {0x30}, simple[12] = {0x3F, 0, 0, 8, 0, 0x80, 0, 0x80, 0, 0x80, 0, 0x80};
+    uint64_t t = 1000000;
+    gamepad_connected(&pad, t);
+    gamepad_window_t w = gamepad_take_window(&pad);
+    EXPECT(w.reports == 0 && w.gap_min_us == 0 && w.gap_max_us == 0, "empty window after connecting");
+
+    gamepad_on_report(&pad, full, sizeof(full), t + 50000);  // first report: no gap (time since connect ignored)
+    gamepad_on_report(&pad, full, sizeof(full), t + 58000);
+    gamepad_on_report(&pad, simple, sizeof(simple), t + 98000);
+    gamepad_on_report(&pad, full, 3, t + 99000);  // too short to parse: not counted
+    gamepad_on_report(&pad, full, sizeof(full), t + 109000);
+    w = gamepad_take_window(&pad);
+    EXPECT(w.reports == 4, "4 reports, got %u", (unsigned)w.reports);
+    EXPECT(w.simple == 1, "1 simple report, got %u", (unsigned)w.simple);
+    EXPECT(w.gap_min_us == 8000, "min gap 8000, got %u", (unsigned)w.gap_min_us);
+    EXPECT(w.gap_max_us == 40000, "max gap 40000, got %u", (unsigned)w.gap_max_us);
+
+    gamepad_on_report(&pad, full, sizeof(full), t + 124000);
+    w = gamepad_take_window(&pad);
+    EXPECT(w.reports == 1 && w.gap_min_us == 15000 && w.gap_max_us == 15000,
+           "a new window measures the gap across the boundary");
+
+    gamepad_connected(&pad, t + 200000);
+    gamepad_on_report(&pad, full, sizeof(full), t + 900000);
+    w = gamepad_take_window(&pad);
+    EXPECT(w.reports == 1 && w.gap_max_us == 0, "reconnecting starts over");
+}
+
 static void test_merge(void) {
     procon_input_t brain = {PROCON_BTN_A, 0xFFF, 0x800, 0x800, 0x000};
     procon_input_t pad = {PROCON_BTN_B, 0x800 + GAMEPAD_STICK_DEADZONE, 0x800, 0x000, 0x900};
@@ -159,6 +189,10 @@ static void test_merge(void) {
 
     m = gamepad_merge(&brain, &NEUTRAL);
     EXPECT(same(&m, &brain), "neutral pad changes nothing");
+
+    EXPECT(!gamepad_stick_deflected(0x800 + GAMEPAD_STICK_DEADZONE, 0x800 - GAMEPAD_STICK_DEADZONE),
+           "on the deadzone edge: centred");
+    EXPECT(gamepad_stick_deflected(0x800, 0x800 - GAMEPAD_STICK_DEADZONE - 1), "past the edge: deflected");
 }
 
 int main(void) {
@@ -167,6 +201,7 @@ int main(void) {
     test_simple_report();
     test_setup();
     test_input_lifecycle();
+    test_window();
     test_merge();
     printf("gamepad: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;

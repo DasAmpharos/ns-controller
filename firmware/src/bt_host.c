@@ -11,6 +11,7 @@
 #include "pico/time.h"
 
 #define INQUIRY_UNITS 4  // one inquiry round: 4 x 1.28 s
+#define WINDOW_US 10000000  // report timing is logged this often while a controller is connected
 
 typedef enum {
     BT_OFF,  // HCI not up yet
@@ -29,6 +30,8 @@ static bd_addr_t s_found_addr;
 static bd_addr_t s_addr;  // connected controller
 static uint16_t s_cid;
 static gamepad_t s_pad;
+static uint64_t s_window_start_us;
+static uint32_t s_poll_max_us;  // longest cyw43_arch_poll() (all Bluetooth work) in the current window
 static uint8_t s_out[GAMEPAD_OUT_MAX];  // hid_host_send_report() keeps the pointer until the report is sent
 
 static uint8_t s_hid_descriptor[300];
@@ -106,9 +109,24 @@ static void on_connection_opened(const uint8_t *packet) {
     s_cid = hid_subevent_connection_opened_get_hid_cid(packet);
     bd_addr_copy(s_addr, addr);
     s_state = BT_CONNECTED;
-    gamepad_connected(&s_pad, time_us_64());
+    s_window_start_us = time_us_64();
+    s_poll_max_us = 0;
+    gamepad_connected(&s_pad, s_window_start_us);
     log_printf("bt: controller %s connected", bd_addr_to_str(addr));
     end_pairing("connected");
+}
+
+// One line per press, release, or stick leaving / returning to centre: with the uptime stamp, a timeline of what
+// the controller sent to set against what the player did.
+static void log_input_change(const procon_input_t *before) {
+    procon_input_t now = gamepad_input(&s_pad);
+    if (now.buttons == before->buttons &&
+        gamepad_stick_deflected(now.lx, now.ly) == gamepad_stick_deflected(before->lx, before->ly) &&
+        gamepad_stick_deflected(now.rx, now.ry) == gamepad_stick_deflected(before->rx, before->ry)) {
+        return;
+    }
+    log_printf("bt: in buttons=0x%06lx L=(%03x,%03x) R=(%03x,%03x)", (unsigned long)now.buttons, now.lx, now.ly,
+               now.rx, now.ry);
 }
 
 static void on_report(const uint8_t *packet) {
@@ -118,7 +136,9 @@ static void on_report(const uint8_t *packet) {
         report++;
         len--;
     }
+    procon_input_t before = gamepad_input(&s_pad);
     gamepad_on_report(&s_pad, report, len, time_us_64());
+    log_input_change(&before);
 }
 
 static void on_hid_event(const uint8_t *packet) {
@@ -267,13 +287,36 @@ bool bt_host_init(void) {
     return hci_power_control(HCI_POWER_ON) == 0;
 }
 
+static void log_window(uint64_t now_us) {
+    gamepad_window_t w = gamepad_take_window(&s_pad);
+    uint32_t ms = (uint32_t)((now_us - s_window_start_us) / 1000);
+    log_printf("bt: %lu s window: %lu reports (%lu Hz, %lu simple), gap min %lu max %lu us, bt poll max %lu us",
+               (unsigned long)(ms / 1000), (unsigned long)w.reports,
+               (unsigned long)(ms ? w.reports * 1000u / ms : 0), (unsigned long)w.simple,
+               (unsigned long)w.gap_min_us, (unsigned long)w.gap_max_us, (unsigned long)s_poll_max_us);
+    s_window_start_us = now_us;
+    s_poll_max_us = 0;
+}
+
 void bt_host_task(uint64_t now_us) {
-    cyw43_arch_poll();  // runs BTstack: every callback above happens in here
+    uint64_t start_us = time_us_64();
+    cyw43_arch_poll();  // runs BTstack (poll mode): every callback above happens in here
+    uint32_t poll_us = (uint32_t)(time_us_64() - start_us);
+    if (poll_us > s_poll_max_us) {
+        s_poll_max_us = poll_us;
+    }
     if (s_pair_until_us && now_us > s_pair_until_us) {
         end_pairing("timed out; nothing found");
     }
     if (s_state == BT_CONNECTED) {
+        procon_input_t before = gamepad_input(&s_pad);
         size_t n = gamepad_poll(&s_pad, now_us, s_out);
+        if (memcmp(&before, &s_pad.input, sizeof(before)) != 0) {
+            log_printf("bt: no report for %u ms; controller input released", GAMEPAD_STALE_US / 1000);
+        }
+        if (now_us - s_window_start_us >= WINDOW_US) {
+            log_window(now_us);
+        }
         if (n && hid_host_send_report(s_cid, 0x01, s_out, (uint16_t)n) != ERROR_CODE_SUCCESS) {
             gamepad_send_failed(&s_pad);
         }

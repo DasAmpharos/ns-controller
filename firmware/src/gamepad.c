@@ -120,6 +120,20 @@ void gamepad_on_report(gamepad_t *pad, const uint8_t *buf, size_t len, uint64_t 
     }
     procon_input_t in;
     if (gamepad_parse_report(buf, len, &in)) {
+        gamepad_window_t *w = &pad->window;
+        if (pad->have_report) {
+            uint64_t gap64 = now_us - pad->last_report_us;
+            uint32_t gap = gap64 > UINT32_MAX ? UINT32_MAX : (uint32_t)gap64;
+            if (w->gap_max_us == 0 || gap < w->gap_min_us) {
+                w->gap_min_us = gap;
+            }
+            if (gap > w->gap_max_us) {
+                w->gap_max_us = gap;
+            }
+        }
+        w->reports++;
+        w->simple += buf[0] == 0x3F;
+        pad->have_report = true;
         pad->input = in;
         pad->last_report_us = now_us;
         if (buf[0] == 0x30) {
@@ -165,11 +179,17 @@ void gamepad_send_failed(gamepad_t *pad) {
     }
 }
 
+gamepad_window_t gamepad_take_window(gamepad_t *pad) {
+    gamepad_window_t w = pad->window;
+    memset(&pad->window, 0, sizeof(pad->window));
+    return w;
+}
+
 procon_input_t gamepad_input(const gamepad_t *pad) {
     return pad->connected ? pad->input : NEUTRAL;
 }
 
-static bool deflected(uint16_t x, uint16_t y) {
+bool gamepad_stick_deflected(uint16_t x, uint16_t y) {
     int dx = (int)x - PROCON_STICK_CENTER, dy = (int)y - PROCON_STICK_CENTER;
     return dx > GAMEPAD_STICK_DEADZONE || dx < -GAMEPAD_STICK_DEADZONE || dy > GAMEPAD_STICK_DEADZONE ||
            dy < -GAMEPAD_STICK_DEADZONE;
@@ -178,11 +198,11 @@ static bool deflected(uint16_t x, uint16_t y) {
 procon_input_t gamepad_merge(const procon_input_t *brain, const procon_input_t *pad) {
     procon_input_t out = *brain;
     out.buttons |= pad->buttons;
-    if (deflected(pad->lx, pad->ly)) {
+    if (gamepad_stick_deflected(pad->lx, pad->ly)) {
         out.lx = pad->lx;
         out.ly = pad->ly;
     }
-    if (deflected(pad->rx, pad->ry)) {
+    if (gamepad_stick_deflected(pad->rx, pad->ry)) {
         out.rx = pad->rx;
         out.ry = pad->ry;
     }

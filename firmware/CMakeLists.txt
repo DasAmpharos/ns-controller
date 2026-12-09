@@ -60,8 +60,13 @@ target_compile_options(ns_controller_fw PRIVATE -Wall -Wextra)
 target_link_libraries(ns_controller_fw PRIVATE pico_stdlib pico_bootrom hardware_uart hardware_watchdog tinyusb_device)
 if (PICO_CYW43_SUPPORTED)
     # Pico W / Pico 2 W: the wireless chip drives the LED, and its Bluetooth radio pairs with controllers
-    # (bt_host.c, configured by src/btstack_config.h). Polled from the main loop; Wi-Fi stays off.
-    target_link_libraries(ns_controller_fw PRIVATE pico_cyw43_arch_none pico_btstack_classic pico_btstack_cyw43)
+    # (bt_host.c, configured by src/btstack_config.h). Wi-Fi stays off.
+    # Poll mode: the driver and BTstack run only inside cyw43_arch_poll() in bt_host_task(). (pico_cyw43_arch_none
+    # runs them from a background interrupt, racing the main loop's state and log buffer.) The SDK only offers
+    # pico_cyw43_arch_poll when lwIP is present, so this is that target's recipe without lwIP.
+    target_link_libraries(ns_controller_fw PRIVATE pico_cyw43_arch pico_async_context_poll pico_btstack_classic
+                          pico_btstack_cyw43)
+    target_compile_definitions(ns_controller_fw PRIVATE PICO_CYW43_ARCH_POLL=1 CYW43_LWIP=0)
     target_compile_definitions(ns_controller_fw PRIVATE NSC_BLUETOOTH=1)
 endif ()
 

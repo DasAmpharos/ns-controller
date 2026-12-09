@@ -6,7 +6,9 @@
 // - Pairing: a window during which the Pico searches for any device whose Class of Device says gamepad or joystick
 //   and connects to the first one found. Opened by bt_host_pair() (BOOTSEL hold, `nsctl pair`) and automatically
 //   for BT_AUTO_PAIR_S after boot while nothing is paired yet.
-// - One controller at a time. All BTstack callbacks run inside bt_host_task() (cyw43_arch_poll), on the main loop.
+// - One controller at a time. All BTstack callbacks run inside bt_host_task() (cyw43_arch_poll, poll mode), on the
+//   main loop, so they share its state and log buffer without locks.
+// - While connected: a line per press/release, and report timing every 10 s (rate, longest gap between reports).
 #pragma once
 
 #include <stdbool.h>
