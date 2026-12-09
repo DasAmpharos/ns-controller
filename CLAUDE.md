@@ -10,6 +10,7 @@ separate gRPC calls; dropped or late packets caused missed and stuck inputs. Thi
 | `firmware/` | C firmware (Pico SDK 2.2.0 + TinyUSB): Pro Controller over USB, framed serial link, keyframe player. Build, flash and test commands in `firmware/README.md` |
 | `nsctl/` | Python package: the brain side of the link (`client.py`, `protocol.py`) and the `nsctl` CLI (`status`, `ping`, `press`, `monitor`, `reboot`) |
 | `docs/protocol.md` | The brain ↔ Pico serial protocol (v1), as implemented |
+| `Makefile` | Common tasks: `build`, `test`, `lint`, `check`, `flash` (USB, BOOTSEL), `status`/`monitor` (nsctl on the brain); `make` lists them |
 | `ns_controller/`, `bin/`, root `pyproject.toml` | The old Python gRPC server for the Pi Zero USB gadget (to be removed, see open items) |
 
 ns-shiny-hunter depends on nsctl as a uv git dependency (`subdirectory = "nsctl"`, branch `main`, commit pinned by
@@ -76,6 +77,15 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   stale release needs full reports; the other setup steps are still given up after 5 tries). The combined
   build is unit-tested and builds for all four boards; not yet flashed. The Pico's frequent `power-on` boots are the
   Switch 2 power-cycling the dock's USB port during sleep, not crashes.
+
+- 2026-12-08: Makefiles in both repos for the common tasks. Here: firmware build/test, nsctl lint, `flash` (copy the
+  .uf2 to a BOOTSEL drive on this machine), nsctl `status`/`monitor` on homelab. The laptop has no host C compiler:
+  the SDK's picotool/pioasm builds use the `~/.pico-sdk/bin` zig `cc` wrappers, which the Makefile puts on PATH (the
+  picotool built that way has no USB support, so `flash` copies the .uf2 instead). homelab's login shell is fish:
+  remote commands in the Makefiles run anything sh-specific under `sh`. The Pico SDK pin is now 2.3.1 (Renovate).
+  Flashing over SWD from homelab (Pico left in the dock) was tried and shelved as too much work for now: Ubuntu's
+  openocd 0.12.0 has no RP2350 target, Raspberry Pi's prebuilt (pico-sdk-tools `openocd-0.12.0+dev`) also needs
+  `libhidapi-hidraw0` from apt plus sudo for the probe's USB node, and the SWD lead's wiring is unchecked.
 
 ## Open items
 
