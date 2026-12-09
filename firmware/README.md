@@ -60,8 +60,23 @@ rebuild.
 ## Bluetooth controller (Pico W / Pico 2 W)
 
 The Pico can pair with a Bluetooth controller in **Switch mode** (an 8BitDo, or a real Pro Controller) and pass its
-input on to the Switch, mixed with the brain's: while no brain macro plays, its buttons are ORed in and a deflected
-stick wins. While a macro plays, the controller is ignored.
+input on to the Switch, mixed with the brain's: its buttons are ORed in and a deflected stick wins. That holds while a
+brain macro plays too, so you can move during a long timed wait; the macro's button presses still land on time (a
+deflected controller stick does replace the macro's stick).
+
+The radio runs on the Pico's **second core** (core 1): the wireless driver, BTstack and the LED live there, and the
+USB side on core 0 only reads the latest controller state through a seqlock (`src/bt_shared.h`). Core 1's log lines
+go through a 16-line queue that core 0 forwards (`log_drop=` in the 60 s `stats:` line counts lines lost when it was
+full). If core 1 stops for 500 ms the controller's input is released (`bt: core 1 stopped ...`). Writing a link key
+(pairing, `nsctl forget`) pauses core 0 for tens of milliseconds, because flash writes stop both cores.
+
+When a controller connects the log shows how long after it paged the Pico the connection opened and the setup
+finished, its device info, and its factory (and any user) stick calibration; the raw stick values are passed on, the
+calibration is only logged. While it is connected the log shows a `bt: in ...` line for every press and release, and
+every 10 s a `bt: 10 s window: ...` line (report rate, shortest and longest gap between reports, longest Bluetooth
+poll) and a `timing: ...` line (longest main loop pass on core 0). An 8BitDo in full report mode sends about 98
+reports a second with gaps of at most about 45 ms; much longer gaps mean a weak or crowded radio link, and show up on
+the Switch as stutter and late releases.
 
 To pair: open a pairing window, then put the controller in pairing mode (8BitDo: switch on in Switch mode with
 START+Y, then hold the pair button 3 s). The Pico connects to the first gamepad it finds and remembers it in flash.
@@ -100,7 +115,7 @@ The first line after a hang says `rebooted by WATCHDOG`.
 |---|---|
 | Fast blink (5 Hz) | Not configured by a host (no USB, or enumeration failed) |
 | Slow blink (1 Hz) | Configured, waiting for the Switch to start input reports (handshake stuck?) |
-| Solid | Input reports flowing; blinks off while a test holds a button |
+| Solid | Input reports flowing; blinks off while a button is held (by the brain or the Bluetooth controller) |
 | Short flash every 2 s | USB suspended (console asleep) |
 | Double flash every 1 s | Bluetooth pairing window open |
 
