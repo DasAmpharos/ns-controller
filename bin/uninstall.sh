@@ -35,6 +35,7 @@ echo "[2/5] Removing service files..."
 rm -f /etc/systemd/system/ns-controller.service
 rm -f /etc/systemd/system/usb-gadget.service
 rm -f /usr/local/bin/setup-usb-gadget.sh
+rm -f /etc/modules-load.d/ns-controller.conf
 echo "  Service files removed"
 
 # 3. Reload systemd
@@ -54,7 +55,7 @@ fi
 
 # 5. Clean up USB gadget
 echo "[5/5] Cleaning up USB gadget..."
-GADGET_DIR="/sys/kernel/config/usb_gadget/procontroller"
+GADGET_DIR="/sys/kernel/config/usb_gadget/procon"
 if [ -d "$GADGET_DIR" ]; then
     if [ -e "$GADGET_DIR/UDC" ]; then
         echo "" > "$GADGET_DIR/UDC" 2>/dev/null || true
@@ -77,16 +78,11 @@ echo "==================================="
 echo ""
 echo "NS-Controller has been removed from your system."
 echo ""
-echo "Note: USB gadget configuration in /boot/config.txt and /etc/modules"
-echo "      has NOT been removed. If you want to completely remove USB gadget"
-echo "      support, manually edit these files:"
+echo "Note: the dwc2 overlay has NOT been removed from the boot config. To remove"
+echo "      USB gadget support completely:"
 echo ""
-echo "  1. sudo nano /boot/config.txt"
+echo "  1. Edit /boot/firmware/config.txt (or /boot/config.txt)"
 echo "     Remove line: dtoverlay=dwc2"
 echo ""
-echo "  2. sudo nano /etc/modules"
-echo "     Remove lines: dwc2 and libcomposite"
+echo "  2. sudo reboot"
 echo ""
-echo "  3. sudo reboot"
-echo ""
-

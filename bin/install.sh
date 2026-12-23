@@ -24,7 +24,7 @@ fi
 
 INSTALL_DIR="/opt/ns-controller"
 SERVICE_USER="${SUDO_USER:-$USER}"
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 echo "Installing to: $INSTALL_DIR"
 echo "Running as user: $SERVICE_USER"
@@ -52,7 +52,8 @@ echo ""
 # 1. Install system dependencies
 echo "[1/7] Installing system dependencies..."
 apt-get update
-apt-get install -y python3-full python3-venv xxd
+# evdev is built from source: it needs a compiler and the Python and kernel headers
+apt-get install -y python3-full python3-venv python3-dev build-essential linux-libc-dev xxd
 # Clean up to save space
 apt-get clean
 echo "  Cleaned apt cache to free up space"
@@ -289,7 +290,8 @@ fi
 # 5. Copy project files
 echo "[5/7] Installing ns-controller application..."
 mkdir -p "$INSTALL_DIR"
-cp -r "$SCRIPT_DIR"/* "$INSTALL_DIR/"
+# Only the server: the rest of the repository is the Pico firmware and nsctl
+cp -r "$REPO_DIR/ns_controller" "$REPO_DIR/pyproject.toml" "$REPO_DIR/README.md" "$INSTALL_DIR/"
 chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
 
 # 6. Install Python dependencies
@@ -305,7 +307,7 @@ sudo -u "$SERVICE_USER" python3 -m venv "$VENV_PATH"
 echo "  Installing packages (this may take a few minutes)..."
 sudo -u "$SERVICE_USER" bash << EOF
 source "$VENV_PATH/bin/activate"
-pip install --no-cache-dir -r "$INSTALL_DIR/requirements.txt"
+pip install --no-cache-dir "$INSTALL_DIR"
 deactivate
 EOF
 
@@ -327,7 +329,7 @@ Requires=usb-gadget.service
 Type=simple
 User=$SERVICE_USER
 WorkingDirectory=$INSTALL_DIR
-ExecStart=$PYTHON_PATH -m ns_controller.cli --host 0.0.0.0 --port 9000
+ExecStart=$PYTHON_PATH -m ns_controller.server --host 0.0.0.0 --port 50051
 Restart=always
 RestartSec=10
 StandardOutput=journal
@@ -358,7 +360,7 @@ echo ""
 echo "Next steps:"
 echo "  1. Reboot the Raspberry Pi: sudo reboot"
 echo "  2. After reboot, connect the Pi to your Nintendo Switch via USB"
-echo "  3. The TCP server will be listening on port 9000"
+echo "  3. The gRPC server will be listening on port 50051"
 echo ""
 echo "Useful commands:"
 echo "  - Check service status: sudo systemctl status ns-controller"
