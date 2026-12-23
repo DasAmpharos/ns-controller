@@ -2,7 +2,7 @@
 
 Implemented by the firmware (`firmware/src/link.c`, host-tested in `firmware/test/test_link.c`) and by `nsctl`
 (`nsctl/nsctl/protocol.py`, `client.py`). Bump `LINK_PROTO_VERSION` (firmware) and `PROTO_VERSION` (nsctl) together
-on any incompatible change; `HELLO` refuses a mismatch.
+on any incompatible change; `nsctl` refuses to connect when the version in `HELLO_REPLY` differs from its own.
 
 ## Physical layer
 
@@ -39,16 +39,16 @@ wire:   COBS( type:u8 | seq:u8 | payload:bytes | crc16:u16le ) | 0x00
 
 ```
 State (12 bytes):
-  buttons: u32   bit i = Button i (layout below); bits 20-31 reserved = 0
+  buttons: u32   one bit per button (layout below); bits 24-31 are ignored
   lx, ly, rx, ry: u16 each, 12-bit value (0..4095), centre 2048
 
 Keyframe (16 bytes):
-  delta_us: u32  time after the previous keyframe (first keyframe: after MACRO_RUN is accepted)
-  state:    State
+  t_us:  u32     time since the start of the macro (when MACRO_RUN is accepted)
+  state: State
 ```
 
-Button bits (same as the old gRPC proto enum, so old code maps 1:1):
-`A0 B1 X2 Y3 L4 R5 ZL6 ZR7 LSTICK8 RSTICK9 PLUS10 MINUS11 HOME12 CAPTURE13 DUP14 DDOWN15 DLEFT16 DRIGHT17 SL18 SR19`
+Button bits (the Pro Controller's input report layout, not the old gRPC proto enum):
+`Y0 X1 B2 A3 R6 ZR7 MINUS8 PLUS9 RSTICK10 LSTICK11 HOME12 CAPTURE13 DOWN16 UP17 RIGHT18 LEFT19 L22 ZL23`
 
 Stick conversion from the old float range: `raw = round((v + 1) * 2047.5)`, clamped to 0..4095.
 
@@ -78,7 +78,7 @@ loaded so far; a gap → `BAD_ARG`). Loading a new `macro_id` discards a partly 
 | 0x80 | `ACK` | `status:u8` |
 | 0x81 | `HELLO_REPLY` | `proto_version:u16, fw_version:u32, max_keyframes:u16, fw_text:utf8` |
 | 0x82 | `STATUS` | `flags:u8, uptime_ms:u32, macro_id:u16, macro_index:u16` |
-| 0x83 | `MACRO_DONE` (seq 0) | `macro_id:u16, result:u8 (0=COMPLETED, 1=ABORTED, 2=SAFETY), start_us:u64, duration_us:u32` |
+| 0x83 | `MACRO_DONE` (seq 0) | `macro_id:u16, result:u8 (0=COMPLETED, 1=ABORTED, 2=SAFETY), start_us:u64, duration_us:u32`; the firmware never sends SAFETY |
 | 0x84 | `BOOT` (seq 0) | `fw_version:u32, reset_reason:u8 (0=power on, 1=watchdog, 2=REBOOT command), fw_text:utf8` |
 | 0x85 | `STATUS_CHANGED` (seq 0) | same as `STATUS`; sent on any flag change |
 | 0x8F | `LOG` (seq 0) | `level:u8 (1 = info), utf8 text`; always on, dropped rather than delay a reply when the TX buffer is full |
@@ -91,11 +91,13 @@ bit3 input reports flowing, bit4 macro running, bit5 safety release active, bit6
 bit7 Bluetooth pairing window open. (Bits 6 and 7 were added without a version bump: an older brain ignores them.)
 
 ACK status: `0 OK, 1 BUSY, 2 BAD_ARG, 3 UNKNOWN_TYPE, 4 VERSION_MISMATCH, 5 MACRO_INCOMPLETE, 6 NOT_READY`.
+The firmware never sends `VERSION_MISMATCH`: `nsctl` makes that check.
 
 ## Pico behaviour rules
 
 1. **Safety release:** once a brain has been heard, no valid frame for 2,000 ms and no macro running → state =
-   neutral, flag bit5 set (cleared by the next valid frame). A running macro is allowed to finish; it ends neutral.
+   neutral, flag bit5 set (cleared by the next valid frame). A running macro is allowed to finish; if
+   its last keyframe isn't neutral, the release follows it.
 2. **Macro end:** after the last keyframe's state is applied, the Pico sends `MACRO_DONE(COMPLETED)`. If the Switch
    stops polling mid-macro (unplugged, asleep), the macro stops with `MACRO_DONE(ABORTED)`.
 3. **One macro at a time.** `SET_STATE`, `MACRO_LOAD`, `MACRO_RUN` while one runs → `BUSY`. `ABORT` always works.
@@ -114,7 +116,7 @@ ACK status: `0 OK, 1 BUSY, 2 BAD_ARG, 3 UNKNOWN_TYPE, 4 VERSION_MISMATCH, 5 MACR
 ## Brain-side compile rules (`MacroBuilder.build()`)
 
 `MacroBuilder` lives in ns-shiny-hunter (`ns_shiny_hunter/controller.py`); its Pico backend (`pico.py`) sends the
-keyframes with nsctl. The action set compiles to absolute times, then to deltas:
+keyframes with nsctl. The action set compiles to absolute times:
 - `click(btns, down_ms)`: press at t, release at t+down_ms, then gap.
 - `repeat_click(btns, count, down_ms, gap_ms)`, `hold`, `spam(interval)` (40% down / 60% up, as in the old executor).
 - `wait(ms)`: advance t.

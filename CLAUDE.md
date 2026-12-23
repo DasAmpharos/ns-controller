@@ -7,9 +7,10 @@ separate gRPC calls; dropped or late packets caused missed and stuck inputs. Thi
 
 | Path | What it is |
 |---|---|
-| `firmware/` | C firmware (Pico SDK 2.2.0 + TinyUSB): Pro Controller over USB, framed serial link, keyframe player. Build, flash and test commands in `firmware/README.md` |
-| `nsctl/` | Python package: the brain side of the link (`client.py`, `protocol.py`) and the `nsctl` CLI (`status`, `ping`, `press`, `monitor`, `reboot`) |
+| `firmware/` | C firmware (Pico SDK 2.3.1 + TinyUSB): Pro Controller over USB, framed serial link, keyframe player. Build, flash and test commands in `firmware/README.md` |
+| `nsctl/` | Python package: the brain side of the link (`client.py`, `protocol.py`) and the `nsctl` CLI (`status`, `ping`, `press`, `monitor`, `pair`, `forget`, `reboot`, `ports`) |
 | `docs/protocol.md` | The brain ↔ Pico serial protocol (v1), as implemented |
+| `context/` | Architecture overview and feature notes; `context/routes.md` lists them |
 | `Makefile` | Common tasks: `build`, `test`, `lint`, `check`, `flash` (USB, BOOTSEL), `status`/`monitor` (nsctl on the brain); `make` lists them |
 | `ns_controller/`, `bin/`, root `pyproject.toml` | The old Python gRPC server for the Pi Zero USB gadget (to be removed, see open items) |
 
@@ -45,7 +46,8 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   code), `archive/python-server` (`c09f524`), `archive/go-server` (`25bf2ab`), `archive/{bdsp,frame-refactor,legacy,
   sync,usb-gadget,wip}`. Remote branches: `main`, `go-server` (the Go port of the server, the Zero W fallback base).
 - 2026-11-02: Pico SDK pinned to 2.2.0, installed at `~/.pico-sdk/sdk/2.2.0` (only the `tinyusb` and `cyw43-driver`
-  submodules); `firmware/CMakeLists.txt` finds it there. Renovate watches the pin.
+  submodules); `firmware/CMakeLists.txt` finds it there. Renovate watches the pin. (Since then:
+  2.3.1 from 2026-11-28, and Bluetooth added the `btstack` submodule.)
 - 2026-11-02: the firmware's handshake deviates from the Python/Go ports in two places: unknown UART subcommands get
   a plain ACK, and unmapped SPI reads return 0xFF. Everything else matches byte for byte (golden vectors recorded
   from the Python `Controller`, `firmware/test/`).
@@ -54,6 +56,9 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 - 2026-11-23: the `firmware` branch was fast-forwarded into `main`; Renovate configured (`renovate.json`: weekly
   grouped minor/patch, lock file maintenance, Pico SDK custom manager). The protocol spec moved here from the
   ns-automation coordination repo (now retired) and was corrected to match the code.
+
+- 2026-11-24: CI added, and Renovate moved to a self-hosted workflow with `renovate.json5` (replacing `renovate.json`):
+  updates merge into `main` without pull requests once CI passes, except a new Pico SDK.
 
 - 2026-12-08: Bluetooth controller passthrough on the Pico itself (BTstack Classic HID host on the CYW43,
   `src/bt_host.c` + hardware-free `src/gamepad.c`). Chosen over an `nsctl gamepad` on the brain so
@@ -66,17 +71,17 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
   on **core 1**, input handed to core 0 through a seqlock, logs through a queue, factory/user stick calibration read
   at connect. #5 had rewritten it to run on the main loop; #7 fixed that rewrite's stutter (the 500 ms stale check
   compared the loop's start time with a report stamped later in the same pass; the unsigned difference wrapped and
-  released every held button until the next report). Kept: #8's core 1 split (core 0 never touches the CYW43, so
-  the radio can't delay USB reports; the LED is driven from core 1 too), its handshake extras (wait for the first
-  report, device info, calibration logs, "Pro Controller" name match, reconnect timing) and its BOOTSEL lockout of
-  core 1; #5/#7's protocol (`BT_PAIR`/`BT_FORGET`, status bits 6/7), nsctl commands, `gamepad.c` merge, stale fix,
-  BTstack poll mode, per-press and 10 s timing logs, and merging during macros (the RNG page runs ~10 min macros).
-  Dropped: #8's `NS_BT_HOST`/`NS_BT_PASSTHROUGH` build flags (Bluetooth is always built for W boards) and its status
-  bit 6 meaning. New: core 0 releases the controller's input if core 1's heartbeat stops for 500 ms of core 0
-  running time (flash-write pauses don't count), and report mode is asked for once a second until it takes (the
-  stale release needs full reports; the other setup steps are still given up after 5 tries). The combined
-  build is unit-tested and builds for all four boards; not yet flashed. The Pico's frequent `power-on` boots are the
-  Switch 2 power-cycling the dock's USB port during sleep, not crashes.
+  released every held button until the next report). Kept: #8's core 1 split (core 0 never touches the CYW43, so the
+  radio can't delay USB reports; the LED is driven from core 1 too), its handshake extras (wait for the first report,
+  device info, calibration logs, "Pro Controller" name match, reconnect timing) and its BOOTSEL lockout of core 1;
+  #5/#7's protocol (`BT_PAIR`/`BT_FORGET`, status bits 6/7), nsctl commands, `gamepad.c` merge, stale fix, BTstack
+  poll mode, per-press and 10 s timing logs, and merging during macros (the RNG page runs ~10 min macros). Dropped:
+  #8's `NS_BT_HOST`/`NS_BT_PASSTHROUGH` build flags (Bluetooth is always built for W boards) and its status bit 6
+  meaning. New: core 0 releases the controller's input if core 1's heartbeat stops for 500 ms of core 0 running time
+  (flash-write pauses don't count), and report mode is asked for once a second until it takes (the stale release needs
+  full reports; the other setup steps are still given up after 5 tries). The combined build is unit-tested and builds
+  for all four boards; first run on the Pico the same day (`0.2.0+47bc7b6`). The Pico's frequent `power-on` boots are
+  the Switch 2 power-cycling the dock's USB port during sleep, not crashes.
 
 - 2026-12-08: Makefiles in both repos for the common tasks. Here: firmware build/test, nsctl lint, `flash` (copy the
   .uf2 to a BOOTSEL drive on this machine), nsctl `status`/`monitor` on homelab. The laptop has no host C compiler:
@@ -92,19 +97,17 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 - Remove the gRPC era from `main`: `ns_controller/`, protos, `bin/install.sh` + USB gadget script, the root
   `pyproject.toml`/`uv.lock` (ns-shiny-hunter's `legacy/` still uses the gRPC client via tag `archive/presplit-brain`,
   which stays). Reusable bits are already ported: the descriptor hex, handshake and SPI blobs live in `firmware/src/`.
-- Update the docs: `firmware/README.md` still describes the Phase 1 spike ("no brain link yet"); the root `README.md`,
-  `INSTALL.md` and `.github/copilot-instructions.md` describe the old server (some of it never existed: TCP port
-  9000, FastAPI, poetry).
 - Test on a Switch 1, including sleep/wake and dock vs. direct.
 - Timing precision for GBA RNG macros: align keyframe playback to USB host polls so each edge lands in a predictable
   poll; compare `bInterval` 1 vs 8 on both consoles.
 - Burn-in: press every button on **System Settings → Controllers → Test Input Devices** and verify via the capture
   card, then a 24 h reset loop.
-- Bluetooth controller: both 8BitDos (`E4:17:D8:E9:9C:13`, `E4:17:D8:B2:CA:F8`) pair and connect. Flash the
-  combined core 1 build and check: pairing, reconnect, BOOTSEL hold (core 1 lockout), no stutter or late releases
-  (`bt: 10 s window` lines vs. the Dec 4 build's), `timing:` loop max on core 0 with the radio busy, `log_drop=`.
-  Then stick ranges (the calibration is logged at connect; apply it if the raw range is off) and Y direction (the
-  0x3F fallback path is unverified).
+- Bluetooth controller: both 8BitDos (`E4:17:D8:E9:9C:13`, `E4:17:D8:B2:CA:F8`) pair and connect. The combined core 1
+  build has run in hunts since 2026-12-08 (homelab's hunt logs to 12-19 show no watchdog resets; the latest boots are
+  `0.2.0+d18aed2-dirty`). Those logs hold no `bt:` lines, so still check with `nsctl monitor`: pairing, reconnect,
+  BOOTSEL hold (core 1 lockout), no stutter or late releases (`bt: 10 s window` lines vs. the Dec 4 build's),
+  `timing:` loop max on core 0 with the radio busy, `log_drop=`. Then stick ranges (the calibration is logged at
+  connect; apply it if the raw range is off) and Y direction (the 0x3F fallback path is unverified).
 
 ## Working rules
 
@@ -113,3 +116,5 @@ its `uv.lock`). After changing nsctl: push here, then `uv lock --upgrade-package
 - Keep `docs/protocol.md` in step with `firmware/src/link.h` and `nsctl/nsctl/protocol.py`; bump the protocol
   version on both sides for incompatible changes.
 - Record new decisions in the log above.
+
+@AGENTS.md

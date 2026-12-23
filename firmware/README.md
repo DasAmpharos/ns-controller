@@ -1,21 +1,25 @@
-# ns-controller firmware (Phase 1 spike)
+# ns-controller firmware
 
-C firmware (Pico SDK 2.2.0 + TinyUSB) that makes a Raspberry Pi Pico (2) W appear to a Nintendo Switch as a wired
-Pro Controller. This spike only proves the USB side. It enumerates, completes the Switch handshake and streams
-input reports. **Press the Pico's BOOTSEL button to play a built-in test** (see below). There is no brain link yet.
+C firmware (Pico SDK + TinyUSB) that makes a Raspberry Pi Pico (2) W appear to a Nintendo Switch as a wired Pro
+Controller. The brain drives it over a serial link ([`docs/protocol.md`](../docs/protocol.md)) with `nsctl`, and it
+plays the brain's macros on its own clock. **Press the Pico's BOOTSEL button to play a built-in test** (see below).
 
 | File | What it is |
 |---|---|
 | `src/procon.c` | Handshake (`0x80` commands), UART subcommands, SPI flash reads, input report packing. Hardware-free |
 | `src/procon_data.c` | HID report descriptor + SPI flash pages, generated from the old gadget/Python sources |
 | `src/usb_descriptors.c` | Device/config/string descriptors (VID `057e`, PID `2009`) |
-| `src/main.c` | Main loop: TinyUSB, reply queue, 8 ms input reports, BOOTSEL tests, LED, watchdog |
+| `src/main.c` | Main loop: TinyUSB, 8 ms input reports, macro playback, safety release, BOOTSEL tests, LED, watchdog |
+| `src/link.c` | Brain link: framing, commands, macro upload. Hardware-free |
+| `src/serial.c` | UART0 driver under the link (1 Mbaud) |
+| `src/bootsel.c` | Reads the BOOTSEL button |
 | `src/bt_host.c` | Bluetooth Classic HID host (BTstack, Pico W / Pico 2 W only): pairing, reconnects, controller input |
+| `src/bt_shared.h` | Seqlock that hands the controller's state from core 1 to core 0 |
 | `src/gamepad.c` | A Switch-mode Bluetooth controller from the host side: report parsing, setup subcommands, input merge. Hardware-free |
 | `src/btstack_config.h` | BTstack sizing for one HID host connection; link keys in the last 8 KB of flash |
-| `src/player.c` | Keyframe player (hardware-free); plays the test sequences now, brain macros in Phase 2 |
+| `src/player.c` | Keyframe player (hardware-free): brain macros and the built-in test sequences |
 | `sequences/*.txt` | Test sequences in nxbt macro format, compiled at build time by `tools/macro2c.py` |
-| `src/log.c` | Non-blocking UART log (ring buffer, never stalls USB) |
+| `src/log.c` | Log lines, sent over the brain link; dropped rather than stalling USB or a reply |
 | `test/` | Host unit tests; golden vectors recorded from the Python `Controller` that worked on the consoles |
 
 ## Build
@@ -96,21 +100,22 @@ remember one host per mode. Afterwards it reconnects by itself when switched on.
 and only one at a time. `nsctl forget` drops all of them. The log shows `bt: ...` lines for each step
 (`nsctl monitor`).
 
-## Logs (strongly recommended)
+## Logs
 
-USB-serial adapter **set to 3.3 V**: Pico **GP0 (pin 1) → adapter RX**, Pico **GND (pin 3) → adapter GND**.
-Do not connect VCC, because the Pico is powered by the Switch. Then run `picocom -b 115200 /dev/ttyUSB0` (or `tio`).
+The log travels over the brain link as protocol frames, so read it with `nsctl monitor`; a plain serial terminal shows
+unreadable data. From this repository, `make monitor` runs it on the brain. Wiring is in
+[`INSTALL.md`](../INSTALL.md#2-wire-the-serial-link).
 
 A healthy connection logs roughly this:
 
 ```
-     0.012 ns-controller firmware 0.1.0-spike+<hash> (pico_w)
+     0.012 ns-controller firmware 0.2.0+<hash> (pico2_w)
      0.240 usb: configured by host (mount #1)
      ...   rx [64] 80 01 ...      / tx [64] 81 01 00 03 ...   (status, handshake, baud, handshake)
      ...   usb 80 04: input reports on
      ...   sub 02: device info / sub 10: spi read 0x6000 ... / sub 30: player lights 0x01
      ...   test: playing 'input-test' (54 keyframes, 18.800 s)
-    10.000 stats: mounted=1 suspended=0 reports=1 lights=0x01 rx=... replies=... inputs=... tests=...
+    60.000 stats: flags=0x0d lights=0x01 rx=... rumble=... replies=... inputs=... link_bad=0 rx_overflow=0 log_drop=0
 ```
 
 The first line after a hang says `rebooted by WATCHDOG`.
@@ -142,7 +147,7 @@ Before you start:
 For each setup (Switch 1 docked via dock USB-A, Switch 1 handheld via USB-C OTG adapter, Switch 2 docked,
 Switch 2 handheld):
 
-1. **Enumerates:** the LED goes from fast blink to slow blink to solid. Log shows `usb: configured`.
+1. **Enumerates:** the LED goes from fast blink to slow blink to solid. Log shows `usb: configured by host`.
 2. **Handshake:** log shows `input reports on`, the SPI reads, and `player lights`. A player LED is assigned on screen.
 3. **Input:** press BOOTSEL once. Every button shows on the test screen exactly once, then both sticks circle.
    Nothing stays held afterwards. Repeat a few times. On a Switch 1, also try the nxbt demo (2 presses).

@@ -1,7 +1,7 @@
 // Keyframe player: applies a timeline of absolute controller states at the right moments.
 //
-// Hardware-free (host-tested). Phase 1 plays sequences compiled into the firmware (tools/macro2c.py);
-// Phase 2 will play timelines uploaded from the brain over UART.
+// Hardware-free (host-tested). Plays timelines uploaded from the brain (link.c) and the test sequences compiled
+// into the firmware (tools/macro2c.py).
 #pragma once
 
 #include <stdbool.h>
